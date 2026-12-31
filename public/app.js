@@ -49,6 +49,7 @@ const S = {
   selected: null,
   view: 'map',
   drawing: null,
+  three: false, // 3D-Ansicht aktiv
   tracking: null, // { id, edit } während «Häuser abhaken»
   fitted: false,
   onlyFree: store.get('onlyFree') === '1',
@@ -158,6 +159,7 @@ function centerOf(a) {
 const boundsOf = (a) => (a.geometry.type === 'Point' ? L.latLngBounds([centerOf(a)]) : L.geoJSON(a.geometry).getBounds());
 // Gebiet ins Bild holen: Flächen ganz zeigen, Punkte in der Nähe.
 function focus(a, minZoom) {
+  if (S.three && map3d) return focus3d(a, minZoom);
   if (a.geometry.type === 'Point') map.setView(centerOf(a), Math.max(map.getZoom(), minZoom));
   else map.fitBounds(boundsOf(a), { maxZoom: 16, paddingTopLeft: [24, 24], paddingBottomRight: [24, Math.round(map.getSize().y * 0.45)] });
 }
@@ -210,6 +212,7 @@ function renderMap() {
     map.fitBounds(bounds, { padding: [24, 24] });
     markFar();
   }
+  if (S.three) render3d();
 }
 
 let me;
@@ -218,7 +221,148 @@ map.on('locationfound', (e) => {
   me = L.circleMarker(e.latlng, { radius: 8, color: '#fff', weight: 3, fillColor: '#1a73e8', fillOpacity: 1, interactive: false }).addTo(map);
 });
 map.on('locationerror', () => toast('Standort nicht verfügbar – bitte im Browser erlauben.'));
-$('#locate').onclick = () => map.locate({ setView: true, maxZoom: 16 });
+$('#locate').onclick = () => (S.three ? locate3d() : map.locate({ setView: true, maxZoom: 16 }));
+
+/* ---------- 3D-Ansicht (Basiskarte von swisstopo) ---------- */
+// Wird erst beim ersten Antippen von «3D» geladen (MapLibre, ca. 1 MB). Bearbeiten und Häuser abhaken bleiben in 2D.
+const STYLE_3D = 'https://vectortiles.geo.admin.ch/styles/ch.swisstopo.basemap.vt/style.json';
+let map3d = null;
+let pins3d = [];
+let me3d = null;
+const loadAsset = (tag, attrs) => new Promise((ok, fail) => {
+  const el = Object.assign(document.createElement(tag), attrs, { onload: ok, onerror: fail });
+  document.head.append(el);
+});
+const showMap3d = (on) => {
+  $('#map3d').hidden = !on;
+  $('#view3d').textContent = on ? '2D' : '3D';
+  $('#view3d').setAttribute('aria-label', on ? 'Zur Kartenansicht 2D' : '3D-Ansicht');
+};
+async function toggle3d() {
+  if (S.three) return leave3d();
+  const btn = $('#view3d');
+  if (!window.maplibregl) {
+    btn.disabled = true;
+    try {
+      await Promise.all([loadAsset('link', { rel: 'stylesheet', href: 'vendor/maplibre-gl.css' }), loadAsset('script', { src: 'vendor/maplibre-gl.js' })]);
+    } catch {
+      return toast('Die 3D-Ansicht konnte nicht geladen werden.');
+    } finally { btn.disabled = false; }
+  }
+  S.three = true;
+  showMap3d(true);
+  // Gleicher Ausschnitt wie in 2D (MapLibre zählt die Zoomstufen um eins versetzt), dann schräg von Süden.
+  const c = map.getCenter();
+  const view = { center: [c.lng, c.lat], zoom: Math.max(map.getZoom() - 1, 13.5), pitch: 60, bearing: -15 };
+  if (!map3d) {
+    map3d = new maplibregl.Map({
+      container: 'map3d', style: STYLE_3D, ...view, maxPitch: 75,
+      attributionControl: { compact: true },
+      // Die Kacheln liegen auch auf dem Haupt-Host; so genügt eine einzige Adresse.
+      transformRequest: (url) => ({ url: url.replace(/\/\/vectortiles\d\.geo\.admin\.ch\//, '//vectortiles.geo.admin.ch/') }),
+    });
+    map3d.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+    map3d.on('load', () => { setup3d(); render3d(); });
+    map3d.on('error', (e) => console.warn('3D', e.error?.message || e));
+  } else {
+    map3d.resize();
+    map3d.jumpTo(view);
+    render3d();
+  }
+  const a = area(S.selected);
+  if (a) focus3d(a);
+}
+function leave3d() {
+  S.three = false;
+  showMap3d(false);
+  if (map3d) {
+    const c = map3d.getCenter();
+    map.setView([c.lat, c.lng], map3d.getZoom() + 1, { animate: false });
+  }
+  map.invalidateSize();
+  markFar();
+}
+function setup3d() {
+  const layers = map3d.getStyle().layers;
+  const firstLabel = layers.find((l) => l.type === 'symbol')?.id;
+  map3d.addSource('gebiete', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+  map3d.addLayer({ id: 'gebiete-fill', type: 'fill', source: 'gebiete', paint: { 'fill-color': ['get', 'color'], 'fill-opacity': ['get', 'opacity'] } }, firstLabel);
+  // Gebäude mit ihrer Höhe aus den swisstopo-Daten.
+  const src = layers.find((l) => l['source-layer'] === 'building')?.source;
+  if (src) {
+    map3d.addLayer({
+      id: 'bauten-3d', type: 'fill-extrusion', source: src, 'source-layer': 'building', minzoom: 13.5,
+      paint: {
+        'fill-extrusion-color': '#e9e3da',
+        'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 6],
+        'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+        'fill-extrusion-opacity': 0.9,
+        'fill-extrusion-vertical-gradient': true,
+      },
+    }, firstLabel);
+  }
+  // Grenzen über den Gebäuden, damit die Gebiete auch zwischen hohen Häusern erkennbar bleiben.
+  map3d.addLayer({ id: 'gebiete-line', type: 'line', source: 'gebiete', layout: { 'line-join': 'round' }, paint: { 'line-color': ['get', 'line'], 'line-width': ['get', 'width'] } }, firstLabel);
+  map3d.on('click', 'gebiete-fill', (e) => {
+    e.originalEvent.handled = true;
+    const a = area(e.features[0]?.properties.id);
+    if (a) select(a.id);
+  });
+  map3d.on('click', (e) => { if (!e.originalEvent.handled && $('#sheet').dataset.kind === 'area') closeSheet(); });
+  map3d.on('mouseenter', 'gebiete-fill', () => { map3d.getCanvas().style.cursor = 'pointer'; });
+  map3d.on('mouseleave', 'gebiete-fill', () => { map3d.getCanvas().style.cursor = ''; });
+}
+function render3d() {
+  if (!map3d || !map3d.getSource('gebiete')) return;
+  const dimmed = (a) => S.onlyFree && a.status !== 'free' && a.id !== S.selected;
+  map3d.getSource('gebiete').setData({
+    type: 'FeatureCollection',
+    features: S.areas.filter((a) => a.geometry.type !== 'Point').map((a) => {
+      const sel = a.id === S.selected;
+      return {
+        type: 'Feature', geometry: a.geometry,
+        properties: {
+          id: a.id,
+          color: dimmed(a) ? '#8a9285' : COLORS[a.status],
+          opacity: dimmed(a) ? 0.08 : a.status === 'done' || S.onlyFree ? 0.55 : 0.45,
+          line: sel ? '#1c2416' : dimmed(a) ? '#8a9285' : COLORS[a.status],
+          width: sel ? 5 : dimmed(a) ? 1 : 3.5,
+        },
+      };
+    }),
+  });
+  pins3d.forEach((m) => m.remove());
+  pins3d = S.areas.map((a) => {
+    const el = document.createElement('div');
+    el.innerHTML = `<span class="badge ${dimmed(a) ? 'dim3d' : a.status}${isMine(a) ? ' mine' : ''}${a.id === S.selected ? ' sel3d' : ''}">${esc(a.code || a.name)}${MARK[a.status]}</span>`;
+    el.className = 'pin3d';
+    el.onclick = (e) => { e.stopPropagation(); select(a.id); };
+    const c = centerOf(a);
+    return new maplibregl.Marker({ element: el }).setLngLat([c.lng, c.lat]).addTo(map3d);
+  });
+}
+function focus3d(a) {
+  const b = boundsOf(a);
+  const cam = map3d.cameraForBounds([[b.getWest(), b.getSouth()], [b.getEast(), b.getNorth()]], {
+    padding: { top: 40, left: 30, right: 30, bottom: Math.round(map3d.getContainer().clientHeight * 0.45) },
+    pitch: map3d.getPitch(), bearing: map3d.getBearing(),
+  });
+  if (cam) map3d.easeTo({ ...cam, zoom: Math.min(cam.zoom, 16.5), pitch: map3d.getPitch(), bearing: map3d.getBearing() });
+}
+function locate3d() {
+  if (!navigator.geolocation) return toast('Standort nicht verfügbar.');
+  navigator.geolocation.getCurrentPosition((pos) => {
+    const ll = [pos.coords.longitude, pos.coords.latitude];
+    if (!me3d) {
+      const el = document.createElement('div');
+      el.className = 'me3d';
+      me3d = new maplibregl.Marker({ element: el });
+    }
+    me3d.setLngLat(ll).addTo(map3d);
+    map3d.flyTo({ center: ll, zoom: 16 });
+  }, () => toast('Standort nicht verfügbar – bitte im Browser erlauben.'), { enableHighAccuracy: true, timeout: 10000 });
+}
+$('#view3d').onclick = toggle3d;
 
 /* ---------- Häuser abhaken ---------- */
 // Gebäude aus OpenStreetMap liegen in einem festen Raster unter /gebaeude/ (erzeugt von scripts/gebaeude.js).
@@ -271,12 +415,13 @@ const pending = new Map(); // Gebäude → true/false, noch nicht gesendet
 let pendingTimer = null;
 
 async function startTracking(a, edit) {
+  if (S.three) leave3d();
   closeSheet();
   setView('map');
   S.tracking = { id: a.id, edit, list: null };
   $('#trackbar').hidden = false;
   map.getContainer().classList.add('tracking');
-  $('#legend').hidden = $('#onlyFree').hidden = true;
+  $('#legend').hidden = $('#onlyFree').hidden = $('#view3d').hidden = true;
   renderTrackbar();
   renderMap();
   map.fitBounds(boundsOf(a), { maxZoom: 18, padding: [16, 16], paddingTopLeft: [16, 70] });
@@ -292,7 +437,7 @@ function stopTracking() {
   S.tracking = null;
   $('#trackbar').hidden = true;
   map.getContainer().classList.remove('tracking');
-  $('#legend').hidden = $('#onlyFree').hidden = S.view !== 'map';
+  $('#legend').hidden = $('#onlyFree').hidden = $('#view3d').hidden = S.view !== 'map';
   houses.clearLayers();
   if ($('#sheet').dataset.kind === 'houses') { $('#sheet').hidden = true; $('#sheet').dataset.kind = ''; }
   renderMap();
@@ -565,7 +710,7 @@ $('#list').onclick = (e) => {
 function setView(view) {
   S.view = view;
   document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
-  $('#legend').hidden = $('#locate').hidden = $('#onlyFree').hidden = view !== 'map';
+  $('#legend').hidden = $('#locate').hidden = $('#onlyFree').hidden = $('#view3d').hidden = view !== 'map';
   renderList();
   if (view === 'map') map.invalidateSize();
 }
@@ -616,7 +761,7 @@ function renderSheet(force) {
       : `<div class="actions two"><button class="btn" data-act="done">Als verteilt markieren</button>
          <button class="btn" data-act="release">Freigeben</button></div>`;
   } else {
-    state = `<b>Verteilt</b> von ${mine ? 'dir' : esc(a.person)} am ${day(a.done_at)}${a.distributed != null ? ` · ${a.distributed} Flyer` : ''}.`;
+    state = `<b>Verteilt</b> von ${mine ? 'dir' : esc(a.person)} am ${day(a.done_at)}${a.distributed != null ? ` · ${a.distributed} Flyer.` : /\.$/.test(day(a.done_at)) ? '' : '.'}`;
     buttons = `<div class="actions"><button class="btn" data-act="reopen">Rückgängig: doch noch nicht fertig</button></div>`;
   }
   if (!currentCampaign()) { state = 'Es läuft gerade keine Kampagne.'; buttons = ''; }

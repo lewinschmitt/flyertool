@@ -73,6 +73,15 @@ main { flex: 1; position: relative; min-height: 0; }
 .pin.dim { opacity: .55; }
 .pin.dim .badge { background: #8a9285; color: #fff; font-size: 10px; padding: 1px 4px; min-width: 0; border-width: 1px; border-radius: 6px; box-shadow: none; }
 .fab { position: absolute; right: 10px; bottom: 34px; z-index: 2; width: 46px; height: 46px; border-radius: 50%; border: 0; background: #fff; color: var(--green); box-shadow: 0 1px 6px rgba(0,0,0,.3); cursor: pointer; display: grid; place-items: center; }
+.fab-3d { bottom: 90px; font-weight: 800; font-size: 15px; }
+.fab:disabled { opacity: .6; }
+#map3d { position: absolute; inset: 0; z-index: 1; background: #e8ece3; }
+#map3d[hidden] { display: none; }
+.pin3d { cursor: pointer; }
+.pin3d .badge.dim3d { background: #8a9285; color: #fff; font-size: 10px; padding: 1px 4px; min-width: 0; border-width: 1px; box-shadow: none; opacity: .7; }
+.pin3d .badge.sel3d { transform: scale(1.2); box-shadow: 0 0 0 4px rgba(28,36,22,.35); }
+.me3d { width: 16px; height: 16px; border-radius: 50%; background: #1a73e8; border: 3px solid #fff; box-shadow: 0 0 4px rgba(0,0,0,.4); }
+#map3d .maplibregl-ctrl-top-right { top: 0; }
 .drawbar { position: absolute; top: 10px; left: 10px; right: 10px; z-index: 4; background: var(--ink); color: #fff; border-radius: 12px; padding: 8px 8px 8px 14px; display: flex; align-items: center; gap: 8px; font-size: 14px; }
 .drawbar span { flex: 1; }
 .trackbar { font-size: 13px; line-height: 1.3; }
