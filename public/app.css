@@ -87,6 +87,7 @@ main { flex: 1; position: relative; min-height: 0; }
 .trackbar { font-size: 13px; line-height: 1.3; }
 .sheet[data-kind=houses] { max-height: 62dvh; }
 .tracking .leaflet-top { top: 66px; }
+.gapbar small { display: block; opacity: .8; }
 .trackbar .bar, .houses .bar { display: block; height: 6px; border-radius: 6px; background: rgba(255,255,255,.25); overflow: hidden; margin-top: 4px; }
 .trackbar .bar i, .houses .bar i { display: block; height: 100%; background: var(--green-bright); }
 .houses { margin: 4px 0 10px; font-size: 14px; }

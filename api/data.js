@@ -1,7 +1,7 @@
 import { timingSafeEqual, createHash } from 'node:crypto';
 import { q, query, INSERT_AREAS } from '../lib/db.js';
 import { shortName } from '../lib/name.js';
-import { withoutOverlap } from '../lib/flaechen.js';
+import { withoutOverlap, extendArea } from '../lib/flaechen.js';
 
 const local = !process.env.VERCEL;
 const TEAM_PW = process.env.TEAM_PASSWORD || (local ? 'gruen' : '');
@@ -101,6 +101,15 @@ function fitted(g, others) {
   return fit;
 }
 const otherShapes = async (exceptId = 0) => (await q`SELECT geometry FROM areas WHERE id <> ${exceptId}`).map((r) => r.geometry);
+
+// Grundriss eines Hauses: geschlossener Ring aus 4–400 Punkten in der Gegend von Zürich.
+function houseRing(r) {
+  if (!Array.isArray(r) || r.length < 3 || r.length > 400) return null;
+  const pts = r.map((p) => (Array.isArray(p) ? [Number(p[0]), Number(p[1])] : [NaN, NaN]));
+  if (!pts.every(([x, y]) => x > 5 && x < 11 && y > 45 && y < 48.5)) return null;
+  const [f, l] = [pts[0], pts.at(-1)];
+  return f[0] === l[0] && f[1] === l[1] ? pts : [...pts, f];
+}
 
 const areaFields = (b) => ({
   code: text(b.code, 12),
@@ -220,6 +229,26 @@ const actions = {
   async area_remove(b) {
     await q`DELETE FROM areas WHERE id = ${id(b.id)}`;
   },
+  // Vergessene Häuser: dem Gebiet zuschlagen oder als «gehört nicht zu uns» ausblenden.
+  async area_extend(b) {
+    const aid = id(b.id);
+    const houses = (Array.isArray(b.houses) ? b.houses : []).slice(0, 100).map(houseRing).filter(Boolean);
+    if (!houses.length) throw new Fail(400, 'Keine Häuser angegeben.');
+    const row = (await q`SELECT name, code, geometry FROM areas WHERE id = ${aid}`)[0];
+    if (!row) throw new Fail(409, 'Dieses Gebiet gibt es nicht mehr.');
+    if (row.geometry.type === 'Point') throw new Fail(400, 'Das Gebiet hat noch keine Fläche – bitte zuerst einzeichnen.');
+    let fit;
+    try { fit = extendArea(row.geometry, houses, await otherShapes(aid)); } catch { fit = null; }
+    if (!fit) throw new Fail(400, 'Die Häuser liessen sich nicht anfügen.');
+    await q`UPDATE areas SET geometry = ${JSON.stringify(fit.geometry)}::jsonb WHERE id = ${aid}`;
+    return { notice: `${houses.length === 1 ? 'Haus' : `${houses.length} Häuser`} zu ${row.code || row.name} hinzugefügt.` };
+  },
+  async building_ignore(b) {
+    const list = (Array.isArray(b.buildings) ? b.buildings : []).map(String).filter((x) => /^[wr]\d{1,12}$/.test(x)).slice(0, 500);
+    if (!list.length) throw new Fail(400, 'Kein Gebäude angegeben.');
+    if (b.on === false) await q`DELETE FROM ignored_buildings WHERE building = ANY(${list})`;
+    else await q`INSERT INTO ignored_buildings (building) SELECT x FROM unnest(${list}::text[]) AS x ON CONFLICT DO NOTHING`;
+  },
   async area_import(b) {
     const raw = (Array.isArray(b.areas) ? b.areas : []).slice(0, 500)
       .map((a, i) => ({ ...areaFields({ ...a, name: text(a.name, 60) || `Gebiet ${i + 1}` }), geometry: geometry(a.geometry) }));
@@ -274,7 +303,8 @@ async function snapshot(role, wanted, name = '') {
     FROM assignments s JOIN campaigns k ON k.id = s.campaign_id
     WHERE lower(s.person) = lower(${name}) AND s.campaign_id <> ${cid}
     ORDER BY k.archived, k.created_at DESC, k.id DESC, s.status, s.area_id` : [];
-  return { role, campaigns, campaign: current ? current.id : null, areas, pickups, elsewhere };
+  const ignored = role === 'admin' ? (await q`SELECT building FROM ignored_buildings`).map((r) => r.building) : undefined;
+  return { role, campaigns, campaign: current ? current.id : null, areas, pickups, elsewhere, ignored };
 }
 
 export default async function handler(req, res) {

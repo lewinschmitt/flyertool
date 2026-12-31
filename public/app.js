@@ -51,6 +51,8 @@ const S = {
   drawing: null,
   three: false, // 3D-Ansicht aktiv
   tracking: null, // { id, edit } während «Häuser abhaken»
+  gaps: null, // { list, index } während «Vergessene Häuser» (Admin)
+  ignored: [],
   fitted: false,
   onlyFree: store.get('onlyFree') === '1',
 };
@@ -88,6 +90,7 @@ function apply(data) {
   S.campaigns = data.campaigns;
   S.pickups = data.pickups || [];
   S.elsewhere = data.elsewhere || [];
+  S.ignored = data.ignored || [];
   S.campaign = data.campaign;
   S.areas = data.areas.sort((a, b) => (a.code || a.name).localeCompare(b.code || b.name, 'de', { numeric: true }));
   if (S.campaign) {
@@ -101,6 +104,7 @@ function apply(data) {
   }
   render();
   if (S.tracking) renderTracking();
+  if (S.gaps) refreshGaps();
 }
 
 async function load(silent) {
@@ -171,7 +175,7 @@ function tap(a) {
 
 function renderMap() {
   shapes.clearLayers();
-  const interactive = !S.drawing && !S.tracking;
+  const interactive = !S.drawing && !S.tracking && !S.gaps;
   // Filter «Nur freie»: vergebene und verteilte Gebiete treten in den Hintergrund (bleiben aber antippbar).
   const dimmed = (a) => S.onlyFree && a.status !== 'free' && a.id !== S.selected;
   const bounds = L.latLngBounds([]);
@@ -191,7 +195,7 @@ function renderMap() {
       shapes.addLayer(poly);
     }
     bounds.extend(boundsOf(a));
-    if (S.tracking) continue;
+    if (S.tracking || S.gaps) continue;
     const c = centerOf(a);
     const pin = L.marker(c, {
       interactive,
@@ -578,6 +582,164 @@ function houseProgress(a, box) {
   });
 }
 
+/* ---------- Vergessene Häuser (Admin) ---------- */
+// Häuser, die in keinem Gebiet liegen, aber von Gebieten umgeben sind (höchstens 60 m vom nächsten,
+// in mindestens 6 von 8 Richtungen liegt innert 150 m ein Gebiet). Häuser am äusseren Rand von
+// Kreis 6 und 10 fallen so nicht auf.
+const KX = 111320 * Math.cos((47.39 * Math.PI) / 180), KY = 110570;
+const NEAR_M = 60, AROUND_M = 150;
+const gapLayer = L.layerGroup().addTo(map);
+const gapRenderer = L.canvas({ padding: 0.3, tolerance: 4 });
+
+function segDist([px, py], [ax, ay], [bx, by]) {
+  const dx = (bx - ax) * KX, dy = (by - ay) * KY;
+  const t = Math.max(0, Math.min(1, (((px - ax) * KX) * dx + ((py - ay) * KY) * dy) / (dx * dx + dy * dy || 1)));
+  return Math.hypot((ax - px) * KX + t * dx, (ay - py) * KY + t * dy);
+}
+const geomDist = (p, g) => Math.min(...(g.type === 'Polygon' ? [g.coordinates] : g.coordinates)
+  .flatMap((poly) => poly.flatMap((r) => r.slice(1).map((q, i) => segDist(p, r[i], q)))));
+
+async function findForgotten() {
+  const shapes = S.areas.filter((a) => a.geometry.type !== 'Point').map((a) => {
+    const b = boundsOf(a);
+    return { a, box: [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()] };
+  });
+  if (!shapes.length) return [];
+  const mx = (AROUND_M + 20) / KX, my = (AROUND_M + 20) / KY;
+  const all = [Math.min(...shapes.map((s) => s.box[0])) - mx, Math.min(...shapes.map((s) => s.box[1])) - my,
+    Math.max(...shapes.map((s) => s.box[2])) + mx, Math.max(...shapes.map((s) => s.box[3])) + my];
+  const keys = [];
+  for (let x = Math.floor(all[0] / CELL[0]); x <= Math.floor(all[2] / CELL[0]); x += 1) {
+    for (let y = Math.floor(all[1] / CELL[1]); y <= Math.floor(all[3] / CELL[1]); y += 1) keys.push(`${x}_${y}`);
+  }
+  const buildings = (await Promise.all(keys.map(loadCell))).flat();
+  const within = (p, s, m) => p[0] >= s.box[0] - m / KX && p[0] <= s.box[2] + m / KX && p[1] >= s.box[1] - m / KY && p[1] <= s.box[3] + m / KY;
+  const covered = (p) => shapes.some((s) => within(p, s, 0) && inGeometry(p, s.a.geometry));
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1], [0.71, 0.71], [-0.71, 0.71], [0.71, -0.71], [-0.71, -0.71]];
+  const out = [];
+  for (const [id, label, ring] of buildings) {
+    const c = ring.reduce((m, p) => [m[0] + p[0] / ring.length, m[1] + p[1] / ring.length], [0, 0]);
+    const close = shapes.filter((s) => within(c, s, AROUND_M));
+    if (!close.length || close.some((s) => within(c, s, 0) && inGeometry(c, s.a.geometry))) continue;
+    const near = close.map((s) => ({ a: s.a, d: geomDist(c, s.a.geometry) })).sort((p, q) => p.d - q.d);
+    if (near[0].d > NEAR_M) continue;
+    let around = 0;
+    for (const [k, [dx, dy]] of dirs.entries()) {
+      for (let m = 10; m <= AROUND_M; m += 10) {
+        if (covered([c[0] + (dx * m) / KX, c[1] + (dy * m) / KY])) { around += 1; break; }
+      }
+      if (around + dirs.length - k - 1 < 6) break; // 6 Richtungen sind nicht mehr erreichbar
+    }
+    if (around < 6) continue;
+    out.push({ id, label, c, ring: [...ring, ring[0]], latlngs: ring.map(([x, y]) => [y, x]), near: near.filter((n) => n.d <= AROUND_M).slice(0, 4) });
+  }
+  // Von Nord nach Süd, damit «Nächstes» der Reihe nach durch die Quartiere führt.
+  return out.sort((p, q) => q.c[1] - p.c[1] || p.c[0] - q.c[0]);
+}
+
+async function startGaps() {
+  closeSheet();
+  setView('map');
+  S.gaps = { list: null, index: -1 };
+  $('#gapbar').hidden = false;
+  $('#legend').hidden = $('#onlyFree').hidden = $('#view3d').hidden = true;
+  map.getContainer().classList.add('tracking');
+  if (S.three) leave3d();
+  $('#gapText').textContent = 'Häuser werden geprüft …';
+  renderMap();
+  await refreshGaps();
+  const list = S.gaps?.list || [];
+  const open = list.filter((h) => !S.ignored.includes(h.id));
+  if (open.length) map.fitBounds(L.latLngBounds(open.flatMap((h) => h.latlngs)), { padding: [20, 20], paddingTopLeft: [20, 80] });
+}
+function stopGaps() {
+  S.gaps = null;
+  $('#gapbar').hidden = true;
+  $('#legend').hidden = $('#onlyFree').hidden = $('#view3d').hidden = S.view !== 'map';
+  map.getContainer().classList.remove('tracking');
+  gapLayer.clearLayers();
+  renderMap();
+}
+let gapRun = 0;
+async function refreshGaps() {
+  const run = ++gapRun;
+  const list = await findForgotten();
+  if (!S.gaps || run !== gapRun) return;
+  S.gaps.list = list;
+  renderGaps();
+}
+function renderGaps() {
+  gapLayer.clearLayers();
+  const list = S.gaps?.list || [];
+  const ignored = new Set(S.ignored);
+  const open = list.filter((h) => !ignored.has(h.id));
+  for (const h of list) {
+    const off = ignored.has(h.id);
+    const poly = L.polygon(h.latlngs, {
+      renderer: gapRenderer, bubblingMouseEvents: false,
+      color: off ? '#8a9285' : '#b3001b', weight: off ? 1 : 2, dashArray: off ? '3 3' : null,
+      fillColor: off ? '#8a9285' : '#ff2d3d', fillOpacity: off ? 0.15 : 0.7,
+    });
+    poly.on('click', () => gapDialog(h));
+    gapLayer.addLayer(poly);
+  }
+  $('#gapText').innerHTML = open.length
+    ? `<b>${open.length} vergessene Häuser</b><small>rot – antippen zum Zuteilen</small>`
+    : `<b>Keine vergessenen Häuser</b>${ignored.size ? '<small>ausgeblendete: grau gestrichelt</small>' : ''}`;
+  $('#gapNext').hidden = !open.length;
+}
+// Benachbarte vergessene Häuser (bis 35 m Abstand, verkettet) – oft eine ganze Häuserzeile.
+function gapCluster(h) {
+  const ignored = new Set(S.ignored);
+  const pool = S.gaps.list.filter((x) => !ignored.has(x.id));
+  const group = [h];
+  for (let i = 0; i < group.length && group.length < 40; i += 1) {
+    for (const x of pool) {
+      if (!group.includes(x) && Math.hypot((x.c[0] - group[i].c[0]) * KX, (x.c[1] - group[i].c[1]) * KY) <= 35) group.push(x);
+    }
+  }
+  return group;
+}
+async function gapDialog(h) {
+  if (S.ignored.includes(h.id)) {
+    if (await ask({ title: h.label || 'Gebäude ohne Adresse', text: 'Dieses Haus ist als «gehört nicht zu uns» ausgeblendet.', ok: 'Wieder anzeigen' })) {
+      act({ action: 'building_ignore', buildings: [h.id], on: false });
+    }
+    return;
+  }
+  const group = gapCluster(h);
+  const options = h.near.map((n) => ({ value: n.a.id, label: `${n.a.code ? n.a.code + ' · ' : ''}${n.a.name}`, hint: `${Math.round(n.d)} m entfernt` }));
+  const v = await ask({
+    title: h.label || 'Gebäude ohne Adresse',
+    text: 'Dieses Haus liegt in keinem Gebiet. Zu welchem gehört es?',
+    fields: [
+      { name: 'area', label: 'Gebiet', type: 'radio', value: options[0]?.value, options },
+      ...(group.length > 1 ? [{
+        name: 'scope', label: 'Welche Häuser?', type: 'radio', value: 'group',
+        options: [
+          { value: 'group', label: `Dieses und ${group.length - 1} benachbarte`, hint: group.slice(0, 8).map((x) => x.label || '–').join(', ') + (group.length > 8 ? ' …' : '') },
+          { value: 'one', label: 'Nur dieses Haus' },
+        ],
+      }] : []),
+    ],
+    ok: 'Zum Gebiet hinzufügen',
+    extra: { label: 'Gehört nicht zu uns – ausblenden', value: 'ignore', withForm: true },
+  });
+  if (!v) return;
+  const chosen = v.scope === 'group' ? group : [h];
+  if (v.extra === 'ignore') return act({ action: 'building_ignore', buildings: chosen.map((x) => x.id), on: true }, `${chosen.length === 1 ? 'Haus' : `${chosen.length} Häuser`} ausgeblendet.`);
+  act({ action: 'area_extend', id: Number(v.area), houses: chosen.map((x) => x.ring) });
+}
+$('#gapDone').onclick = stopGaps;
+$('#gapNext').onclick = () => {
+  const ignored = new Set(S.ignored);
+  const open = (S.gaps?.list || []).filter((h) => !ignored.has(h.id));
+  if (!open.length) return;
+  S.gaps.index = (S.gaps.index + 1) % open.length;
+  const h = open[S.gaps.index];
+  map.setView(L.latLngBounds(h.latlngs).getCenter(), Math.max(map.getZoom(), 18));
+};
+
 /* ---------- Flächen zeichnen (Admin) ---------- */
 function startDraw(onDone) {
   closeSheet();
@@ -716,7 +878,7 @@ function setView(view) {
 }
 document.querySelector('.tabs').onclick = (e) => {
   const b = e.target.closest('button');
-  if (b) { if (S.tracking) stopTracking(); closeSheet(); setView(b.dataset.view); }
+  if (b) { if (S.tracking) stopTracking(); if (S.gaps) stopGaps(); closeSheet(); setView(b.dataset.view); }
 };
 
 /* ---------- Gebiets-Detail (Bottom Sheet) ---------- */
@@ -957,6 +1119,7 @@ function openAdmin() {
       <button class="btn" data-act="a-new">Gebiet einzeichnen</button>
       <button class="btn" data-act="a-import">GeoJSON importieren</button>
     </div>
+    <div class="actions"><button class="btn" data-act="a-gaps">Vergessene Häuser finden</button></div>
     <h3 class="sub">Teilen &amp; Auswerten</h3>
     <div class="actions two">
       <button class="btn" data-act="invite">Einladungslink</button>
@@ -1006,6 +1169,7 @@ const ADMIN = {
     if (await ask({ title: `«${p.label}» löschen?`, text: 'Der Abholort steht danach nicht mehr zur Auswahl. Bereits erfasste Abholungen bleiben beim Gebiet vermerkt.', ok: 'Löschen' })) act({ action: 'pickup_remove', id: p.id });
   },
   'a-new'() { startDraw((geometry) => areaForm(null, geometry)); },
+  'a-gaps'() { startGaps(); },
   'a-import'() {
     const input = Object.assign(document.createElement('input'), { type: 'file', accept: '.geojson,.json,application/geo+json,application/json' });
     input.onchange = async () => {
@@ -1079,7 +1243,7 @@ function ask({ title, text, fields = [], ok = 'OK', cancel = 'Abbrechen', error,
     const close = (value) => { modal.hidden = true; modal.innerHTML = ''; resolve(value); };
     form.onsubmit = (e) => { e.preventDefault(); close(Object.fromEntries(new FormData(form))); };
     if (cancel) form.querySelector('[data-cancel]').onclick = () => close(null);
-    if (extra) form.querySelector('[data-extra]').onclick = () => close(extra.value);
+    if (extra) form.querySelector('[data-extra]').onclick = () => close(extra.withForm ? { ...Object.fromEntries(new FormData(form)), extra: extra.value } : extra.value);
   });
 }
 
@@ -1135,11 +1299,11 @@ function render() {
   renderList();
   renderSheet();
 }
-map.on('click', () => { if (!S.drawing && !S.tracking && $('#sheet').dataset.kind === 'area') closeSheet(); });
+map.on('click', () => { if (!S.drawing && !S.tracking && !S.gaps && $('#sheet').dataset.kind === 'area') closeSheet(); });
 
 if (!S.pw || !S.name) login(); else load();
 // Stand regelmässig nachladen, damit alle dieselbe Karte sehen.
 setInterval(() => {
-  if (!document.hidden && S.pw && !S.drawing && !pending.size && $('#modal').hidden) load(true);
+  if (!document.hidden && S.pw && !S.drawing && !S.gaps && !pending.size && $('#modal').hidden) load(true);
 }, 20000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.pw && !S.drawing && $('#modal').hidden) load(true); });
