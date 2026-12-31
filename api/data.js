@@ -153,6 +153,19 @@ const actions = {
     const cid = await openCampaign(b.campaign);
     await q`DELETE FROM assignments WHERE campaign_id = ${cid} AND area_id = ${id(b.id)}`;
   },
+  // Gebäude abhaken oder Häkchen entfernen. `buildings`: Liste von OSM-Kennungen, `on`: true/false.
+  async mark(b) {
+    const cid = await openCampaign(b.campaign);
+    const aid = id(b.id);
+    const list = (Array.isArray(b.buildings) ? b.buildings : [b.building])
+      .map((x) => String(x ?? '')).filter((x) => /^[wr]\d{1,12}$/.test(x)).slice(0, 2000);
+    if (!list.length) throw new Fail(400, 'Kein Gebäude angegeben.');
+    const held = await q`SELECT 1 FROM assignments WHERE campaign_id = ${cid} AND area_id = ${aid}`;
+    if (!held.length) throw new Fail(409, 'Dieses Gebiet ist nicht mehr vergeben.');
+    if (b.on === false) await q`DELETE FROM marks WHERE campaign_id = ${cid} AND area_id = ${aid} AND building = ANY(${list})`;
+    else await q`INSERT INTO marks (campaign_id, area_id, building)
+                 SELECT ${cid}, ${aid}, x FROM unnest(${list}::text[]) AS x ON CONFLICT DO NOTHING`;
+  },
   async comment(b) {
     const cid = b.campaign ? id(b.campaign, 'Kampagne') : null;
     const known = cid ? (await q`SELECT 1 FROM campaigns WHERE id = ${cid}`).length : 0;
@@ -231,7 +244,7 @@ const actions = {
       : undefined;
   },
 };
-const TEAM_ACTIONS = new Set(['claim', 'done', 'reopen', 'release', 'comment']);
+const TEAM_ACTIONS = new Set(['claim', 'done', 'reopen', 'release', 'comment', 'mark']);
 
 // ---- Aktueller Stand ----------------------------------------------------------
 async function snapshot(role, wanted, name = '') {
@@ -239,7 +252,7 @@ async function snapshot(role, wanted, name = '') {
   const campaigns = role === 'admin' ? all : all.filter((c) => !c.archived);
   const current = campaigns.find((c) => c.id === Number(wanted)) || campaigns.find((c) => !c.archived) || campaigns[0] || null;
   const cid = current ? current.id : 0;
-  const [areas, comments, pickups] = await Promise.all([
+  const [areas, comments, pickups, marks] = await Promise.all([
     q`SELECT a.id, a.code, a.name, a.flyers, a.description, a.map_url, a.geometry,
              COALESCE(s.status, 'free') AS status, s.person, s.claimed_at, s.done_at, s.distributed,
              s.ordered, s.pickup, s.pickup_day, s.shortfall
@@ -249,9 +262,11 @@ async function snapshot(role, wanted, name = '') {
       FROM comments c LEFT JOIN campaigns k ON k.id = c.campaign_id
       ORDER BY c.created_at, c.id`,
     q`SELECT id, label, details FROM pickups ORDER BY id`,
+    q`SELECT area_id, array_agg(building ORDER BY building) AS list FROM marks WHERE campaign_id = ${cid} GROUP BY area_id`,
   ]);
-  const byArea = new Map(areas.map((a) => [a.id, Object.assign(a, { comments: [] })]));
+  const byArea = new Map(areas.map((a) => [a.id, Object.assign(a, { comments: [], marks: [] })]));
   for (const { area_id, ...c } of comments) byArea.get(area_id)?.comments.push(c);
+  for (const m of marks) { const a = byArea.get(m.area_id); if (a) a.marks = m.list; }
   // Für «Meine Gebiete»: was dieselbe Person in den anderen Kampagnen übernommen hat –
   // zuerst laufende, dann abgeschlossene Kampagnen; innerhalb einer Kampagne Offenes vor Erledigtem.
   const elsewhere = name ? await q`

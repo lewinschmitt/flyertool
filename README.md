@@ -10,6 +10,7 @@ Koordiniert, wer in welchem Gebiet Flyer verteilt – mit Karte, mehreren parall
 - **Für Freiwillige**: Link öffnen, Name + Team-Passwort (einmalig), Gebiet antippen, «Ich übernehme dieses Gebiet», später «Fertig verteilt»
 - **Beim Übernehmen** fragt das Tool, wie viele Flyer jemand nimmt und woher sie kommen: «Ich habe die Flyer schon» oder Abholung bei einem der Abholorte, mit Wunschtermin. Die Abholorte (Name, Adresse, Kontakt) legst du unter «Verwalten» an; dort stehen auch die offenen Abholungen pro Ort.
 - **Beim Abschliessen** gibt es neben der Anzahl verteilter Flyer ein Textfeld «Zu wenig Flyer gehabt?» – der Eintrag erscheint gelb markiert beim Gebiet, in der Liste und im CSV-Export.
+- **Häuser abhaken** (freiwillig): Wer ein Gebiet übernommen hat, kann unterwegs festhalten, wo die Flyer schon sind – auf der Karte ein Haus antippen (es wird grün und zeigt kurz seine Adresse) oder in der Liste «Strassen» eine ganze Strasse bzw. einzelne Hausnummern. Das Gebiet zeigt dann «23 von 144 Häusern»; sind alle abgehakt, fragt das Tool, ob das Gebiet fertig verteilt ist. Andere sehen den Fortschritt und können die abgehakten Häuser anschauen, aber nicht ändern.
 - **«Meine Gebiete»** zeigt zuerst die eigenen Gebiete der gewählten Kampagne, darunter abgesetzt jene aus anderen Kampagnen – erst laufende, dann abgeschlossene
 - **Notizen pro Gebiet** bleiben über Kampagnen hinweg erhalten (z. B. «Briefkästen im Innenhof»)
 - **Verwalten** (mit Admin-Passwort): Kampagnen anlegen/abschliessen/leeren, Gebiete bearbeiten, Flächen einzeichnen, GeoJSON importieren, CSV exportieren, Einladungslink erzeugen
@@ -45,6 +46,7 @@ Läuft auf http://localhost:3000 mit einer eingebetteten Datenbank in `./.locald
 | `lib/grenzen.js` | Grenzen der Gebiete als GeoJSON-Flächen |
 | `lib/flaechen.js` | Regel «Gebiete überlappen sich nicht»: schneidet neue Flächen an den Nachbarn ab |
 | `public/karten/` | Detailpläne der Gebiete (PNG) |
+| `public/gebaeude/` | Gebäude mit Adressen aus OpenStreetMap zum Abhaken, in einem Raster von ca. 380 × 280 m (erzeugt von `scripts/gebaeude.js`) |
 | `dev.js` | Lokaler Entwicklungsserver |
 
 ## Gut zu wissen
@@ -54,6 +56,7 @@ Läuft auf http://localhost:3000 mit einer eingebetteten Datenbank in `./.locald
 - **H5 Segantinistrasse** hat keinen Detailplan. Seine Fläche ist eine Schätzung: der Block zwischen den Nachbargebieten, auf den die alte Übersichtskarte zeigt. Bitte prüfen und bei Bedarf neu zeichnen.
 - Bestehende Datenbanken erhalten die neuen Grenzen beim nächsten Aufruf automatisch – ausser bei Gebieten, deren Fläche von Hand geändert wurde.
 - Die **Detailpläne** (33 PNG-Bilder) liegen in `public/karten/` und gehören zum Repository; das Tool ist damit von der alten Seite unabhängig. `npm run karten` lädt nur noch fehlende Bilder von `ps-ps.ch/gruene-6-10/karten/` nach.
+- **Gebäude zum Abhaken** stammen aus OpenStreetMap (© OpenStreetMap-Mitwirkende, ODbL) und liegen als statische Dateien in `public/gebaeude/` – rund 19 000 Gebäude, davon gut 6 900 in den 34 Gebieten. Zu einem Gebiet gehört ein Gebäude, wenn seine Mitte in der Fläche liegt; neu gezeichnete Grenzen wirken sich also sofort aus. Garagen, Schuppen und kleine Nebenbauten ohne Adresse sind weggelassen. `npm run gebaeude` holt den aktuellen Stand von OpenStreetMap (ca. 2 Minuten). Die Häkchen gehören zur Übernahme: Beim Freigeben eines Gebiets oder Leeren der Kampagne verschwinden sie, bei «Rückgängig: doch noch nicht fertig» bleiben sie.
 - **Namen**: Gefragt wird einfach nach dem Namen – ob Vorname, Spitzname oder ganzer Name, entscheidet jede Person selbst. Wer auch einen Nachnamen eintippt, erscheint mit dessen erstem Buchstaben («Anna Muster» → «Anna M.»); der ganze Nachname wird nie gespeichert oder angezeigt. Bestehende Einträge werden einmalig angepasst.
 - **Schutz vor Passwort-Raten**: Nach 10 falschen Passwörtern innert 15 Minuten wird der Absender (IP-Adresse) gesperrt, bis die Fehlversuche aus dem Zeitfenster gefallen sind – auch für das richtige Passwort. Die Werte stehen oben in `api/data.js` (`MAX_FAILURES`, `WINDOW_MIN`). Wer hinter derselben Adresse sitzt (z. B. gemeinsames WLAN), ist mitgesperrt. Gegen Angriffe von sehr vielen Adressen hilft nur ein langes Passwort.
 - Das Team-Passwort schützt vor zufälligen Besuchern, ist aber kein Konto-System: Wer es kennt, kann Gebiete übernehmen und freigeben.

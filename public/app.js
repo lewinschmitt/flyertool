@@ -49,6 +49,7 @@ const S = {
   selected: null,
   view: 'map',
   drawing: null,
+  tracking: null, // { id, edit } während «Häuser abhaken»
   fitted: false,
   onlyFree: store.get('onlyFree') === '1',
 };
@@ -92,7 +93,13 @@ function apply(data) {
     store.set('campaign', String(S.campaign));
     history.replaceState(null, '', location.pathname + '?k=' + S.campaign);
   }
+  // Noch nicht gesendete Häkchen nicht vom Serverstand überschreiben lassen.
+  if (pending.size && S.tracking) {
+    const a = area(S.tracking.id);
+    if (a) { const set = marked(a); for (const [x, on] of pending) { if (on) set.add(x); else set.delete(x); } a.marks = [...set]; }
+  }
   render();
+  if (S.tracking) renderTracking();
 }
 
 async function load(silent) {
@@ -162,7 +169,7 @@ function tap(a) {
 
 function renderMap() {
   shapes.clearLayers();
-  const interactive = !S.drawing;
+  const interactive = !S.drawing && !S.tracking;
   // Filter «Nur freie»: vergebene und verteilte Gebiete treten in den Hintergrund (bleiben aber antippbar).
   const dimmed = (a) => S.onlyFree && a.status !== 'free' && a.id !== S.selected;
   const bounds = L.latLngBounds([]);
@@ -173,15 +180,17 @@ function renderMap() {
         interactive,
         // Ohne dies würde der Klick zur Karte weiterwandern und das eben geöffnete Gebiet gleich wieder schliessen.
         bubblingMouseEvents: false,
-        style: dimmed(a)
+        style: S.tracking ? { color: COLORS[a.status], weight: a.id === S.tracking.id ? 3 : 1.5, fill: false, opacity: a.id === S.tracking.id ? 0.9 : 0.4 }
+          : dimmed(a)
           ? { color: '#8a9285', weight: 1, fillColor: '#8a9285', fillOpacity: 0.08 }
           : { color: selected ? '#1c2416' : COLORS[a.status], weight: selected ? 4 : S.onlyFree ? 3.5 : 2.5, fillColor: COLORS[a.status], fillOpacity: a.status === 'done' || S.onlyFree ? 0.45 : 0.3 },
       });
       if (interactive) poly.on('click', () => tap(a));
       shapes.addLayer(poly);
     }
-    const c = centerOf(a);
     bounds.extend(boundsOf(a));
+    if (S.tracking) continue;
+    const c = centerOf(a);
     const pin = L.marker(c, {
       interactive,
       keyboard: false,
@@ -210,6 +219,219 @@ map.on('locationfound', (e) => {
 });
 map.on('locationerror', () => toast('Standort nicht verfügbar – bitte im Browser erlauben.'));
 $('#locate').onclick = () => map.locate({ setView: true, maxZoom: 16 });
+
+/* ---------- Häuser abhaken ---------- */
+// Gebäude aus OpenStreetMap liegen in einem festen Raster unter /gebaeude/ (erzeugt von scripts/gebaeude.js).
+// Ein Gebäude gehört zum Gebiet, wenn seine Mitte in der Fläche liegt – so passt es auch nach einem Neuzeichnen.
+const CELL = [0.005, 0.0025];
+const cellKey = (lon, lat) => `${Math.floor(lon / CELL[0])}_${Math.floor(lat / CELL[1])}`;
+const cells = new Map();
+const loadCell = (k) => {
+  if (!cells.has(k)) cells.set(k, fetch(`gebaeude/${k}.json`).then((r) => (r.ok ? r.json() : [])).catch(() => { cells.delete(k); return []; }));
+  return cells.get(k);
+};
+const inRing = ([x, y], ring) => {
+  let hit = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) hit = !hit;
+  }
+  return hit;
+};
+const inGeometry = (p, g) => (g.type === 'Polygon' ? [g.coordinates] : g.type === 'MultiPolygon' ? g.coordinates : [])
+  .some((poly) => inRing(p, poly[0]) && !poly.slice(1).some((hole) => inRing(p, hole)));
+// «Hardstrasse 12, 14 · Röntgenstrasse 3» → [['Hardstrasse', '12'], ['Hardstrasse', '14'], ['Röntgenstrasse', '3']]
+const addresses = (label) => label.split(' · ').flatMap((part) => {
+  const m = /^(.*?) (\d.*)$/.exec(part);
+  return m ? m[2].split(', ').map((nr) => [m[1], nr]) : [];
+});
+const houseCache = new Map();
+// Gebäude eines Gebiets: [{ id, label, ring: [[lat, lng], …] }], nach Adresse sortiert.
+async function housesOf(a) {
+  if (a.geometry.type === 'Point') return [];
+  const key = `${a.id}:${JSON.stringify(a.geometry)}`;
+  if (houseCache.has(key)) return houseCache.get(key);
+  const b = boundsOf(a);
+  const keys = [];
+  for (let x = Math.floor(b.getWest() / CELL[0]); x <= Math.floor(b.getEast() / CELL[0]); x += 1) {
+    for (let y = Math.floor(b.getSouth() / CELL[1]); y <= Math.floor(b.getNorth() / CELL[1]); y += 1) keys.push(`${x}_${y}`);
+  }
+  const list = (await Promise.all(keys.map(loadCell))).flat()
+    .filter(([, , ring]) => inGeometry(ring.reduce((c, p) => [c[0] + p[0] / ring.length, c[1] + p[1] / ring.length], [0, 0]), a.geometry))
+    .map(([id, label, ring]) => ({ id, label, ring: ring.map(([x, y]) => [y, x]) }))
+    .sort((p, q) => (p.label || '~').localeCompare(q.label || '~', 'de', { numeric: true }));
+  houseCache.set(key, list);
+  return list;
+}
+const marked = (a) => new Set(a?.marks || []);
+
+const houses = L.layerGroup().addTo(map);
+const houseRenderer = L.canvas({ padding: 0.3, tolerance: 4 });
+const pending = new Map(); // Gebäude → true/false, noch nicht gesendet
+let pendingTimer = null;
+
+async function startTracking(a, edit) {
+  closeSheet();
+  setView('map');
+  S.tracking = { id: a.id, edit, list: null };
+  $('#trackbar').hidden = false;
+  map.getContainer().classList.add('tracking');
+  $('#legend').hidden = $('#onlyFree').hidden = true;
+  renderTrackbar();
+  renderMap();
+  map.fitBounds(boundsOf(a), { maxZoom: 18, padding: [16, 16], paddingTopLeft: [16, 70] });
+  const list = await housesOf(a);
+  if (S.tracking?.id !== a.id) return;
+  S.tracking.list = list;
+  if (!list.length) toast('Für dieses Gebiet sind keine Gebäude hinterlegt.');
+  else if (edit) toast('Haus antippen = verteilt. Nochmals antippen = wieder offen.');
+  renderTracking();
+}
+function stopTracking() {
+  flushMarks();
+  S.tracking = null;
+  $('#trackbar').hidden = true;
+  map.getContainer().classList.remove('tracking');
+  $('#legend').hidden = $('#onlyFree').hidden = S.view !== 'map';
+  houses.clearLayers();
+  if ($('#sheet').dataset.kind === 'houses') { $('#sheet').hidden = true; $('#sheet').dataset.kind = ''; }
+  renderMap();
+}
+function renderTrackbar() {
+  const t = S.tracking;
+  const a = t && area(t.id);
+  if (!a) return;
+  const done = marked(a);
+  const total = t.list?.length;
+  const n = t.list ? t.list.filter((h) => done.has(h.id)).length : done.size;
+  $('#trackText').innerHTML = `<b>${esc(a.code || a.name)}</b> · ${total == null ? 'Gebäude laden …' : `${n} von ${total} Häusern`}
+    ${total ? `<span class="bar"><i style="width:${(n / total) * 100}%"></i></span>` : ''}`;
+  $('#trackList').textContent = $('#sheet').dataset.kind === 'houses' ? 'Karte' : 'Strassen';
+}
+function renderTracking() {
+  houses.clearLayers();
+  const t = S.tracking;
+  const a = t && area(t.id);
+  if (!a) { if (t) stopTracking(); return; }
+  if (t.edit && !(a.status === 'claimed' && currentCampaign() && !currentCampaign().archived)) t.edit = false;
+  const done = marked(a);
+  for (const h of t.list || []) {
+    const on = done.has(h.id);
+    const poly = L.polygon(h.ring, {
+      renderer: houseRenderer, bubblingMouseEvents: false, interactive: true,
+      color: on ? '#2b6a12' : '#1c2416', weight: on ? 1 : 1.5, fillColor: on ? COLORS.done : '#ffffff', fillOpacity: on ? 0.75 : 0.55,
+    });
+    poly.on('click', () => tapHouse(a, h));
+    houses.addLayer(poly);
+  }
+  renderTrackbar();
+  if ($('#sheet').dataset.kind === 'houses') renderHouseList();
+}
+function tapHouse(a, h) {
+  if (!S.tracking.edit) return toast(h.label || 'Gebäude ohne Adresse');
+  const on = !marked(a).has(h.id);
+  setMarks(a, [h.id], on);
+  toast(`${on ? '✓ ' : ''}${h.label || 'Gebäude ohne Adresse'}${on ? '' : ' – wieder offen'}`);
+}
+// Häkchen sofort zeigen, gesammelt senden (schnelles Antippen = eine Anfrage).
+function setMarks(a, ids, on) {
+  const set = marked(a);
+  for (const x of ids) { if (on) set.add(x); else set.delete(x); pending.set(x, on); }
+  a.marks = [...set];
+  renderTracking();
+  clearTimeout(pendingTimer);
+  pendingTimer = setTimeout(flushMarks, 800);
+  const list = S.tracking?.list;
+  if (on && list?.length && list.every((h) => set.has(h.id))) {
+    setTimeout(async () => {
+      if (await ask({ title: 'Alle Häuser abgehakt!', text: `Ist ${a.code || a.name} damit fertig verteilt?`, ok: 'Ja, weiter', cancel: 'Noch nicht' })) {
+        stopTracking();
+        S.selected = a.id;
+        renderSheet(true);
+        $('#sheet [data-act="done"]')?.click();
+      }
+    }, 300);
+  }
+}
+function flushMarks() {
+  clearTimeout(pendingTimer);
+  const id = S.tracking?.id;
+  if (!pending.size || !id) return;
+  const groups = [true, false].map((on) => [on, [...pending].filter(([, v]) => v === on).map(([k]) => k)]);
+  pending.clear();
+  for (const [on, buildings] of groups) {
+    if (buildings.length) api({ action: 'mark', id, buildings, on }).catch(() => {});
+  }
+}
+$('#trackDone').onclick = () => {
+  const id = S.tracking?.id;
+  stopTracking();
+  if (id) select(id);
+};
+$('#trackList').onclick = () => {
+  if ($('#sheet').dataset.kind === 'houses') { $('#sheet').hidden = true; $('#sheet').dataset.kind = ''; renderTrackbar(); return; }
+  renderHouseList();
+};
+
+// Liste nach Strassen: ganze Strasse oder einzelne Hausnummern abhaken.
+function renderHouseList() {
+  const t = S.tracking;
+  const a = t && area(t.id);
+  if (!a || !t.list) return;
+  const done = marked(a);
+  const streets = new Map();
+  for (const h of t.list) {
+    const adr = addresses(h.label || '');
+    for (const [st, nr] of adr.length ? adr : [['Ohne Adresse', '•']]) {
+      if (!streets.has(st)) streets.set(st, []);
+      const row = streets.get(st);
+      if (!row.some((x) => x.h === h)) row.push({ h, nr });
+      else row.find((x) => x.h === h).nr += `/${nr}`;
+    }
+  }
+  const sheet = $('#sheet');
+  const y = sheet.dataset.kind === 'houses' ? sheet.scrollTop : 0;
+  sheet.dataset.kind = 'houses';
+  sheet.hidden = false;
+  sheet.innerHTML = `<div class="sheet-head"><h2>${esc(a.code || a.name)} · Strassen</h2>
+      <button class="close" data-act="houses-close" aria-label="Schliessen">×</button></div>
+    ${t.edit ? '<p class="hint">Strasse antippen = alle Häuser dieser Strasse. Nummern einzeln antippen = einzelne Häuser.</p>' : ''}
+    ${[...streets].sort((p, q) => (p[0] === 'Ohne Adresse') - (q[0] === 'Ohne Adresse') || p[0].localeCompare(q[0], 'de')).map(([st, rows]) => {
+      const n = rows.filter((r) => done.has(r.h.id)).length;
+      return `<div class="street${n === rows.length ? ' all' : ''}">
+        <button type="button" class="street-name" data-street="${esc(st)}" ${t.edit ? '' : 'disabled'}><span>${n === rows.length ? '✓ ' : ''}${esc(st)}</span><small>${n}/${rows.length}</small></button>
+        <div class="nrs">${rows.map((r) => `<button type="button" class="nr${done.has(r.h.id) ? ' on' : ''}" data-house="${esc(r.h.id)}" ${t.edit ? '' : 'disabled'}>${esc(r.nr)}</button>`).join('')}</div>
+      </div>`;
+    }).join('')}`;
+  sheet.scrollTop = y;
+  sheet._streets = streets;
+  renderTrackbar();
+}
+$('#sheet').addEventListener('click', (e) => {
+  if ($('#sheet').dataset.kind !== 'houses') return;
+  const a = area(S.tracking?.id);
+  if (!a) return;
+  if (e.target.closest('[data-act="houses-close"]')) { $('#sheet').hidden = true; $('#sheet').dataset.kind = ''; renderTrackbar(); return; }
+  if (!S.tracking.edit) return;
+  const nr = e.target.closest('[data-house]');
+  const st = e.target.closest('[data-street]');
+  if (nr) setMarks(a, [nr.dataset.house], !marked(a).has(nr.dataset.house));
+  else if (st) {
+    const ids = $('#sheet')._streets.get(st.dataset.street).map((r) => r.h.id);
+    const all = ids.every((x) => marked(a).has(x));
+    setMarks(a, ids, !all);
+  }
+});
+// Fortschritt im Gebietsblatt; die Gesamtzahl kommt nach, sobald die Gebäude geladen sind.
+function houseProgress(a, box) {
+  housesOf(a).then((list) => {
+    if (!box.isConnected || !list.length) { if (box.isConnected && !list.length) box.remove(); return; }
+    const done = marked(a);
+    const n = list.filter((h) => done.has(h.id)).length;
+    box.querySelector('[data-count]').innerHTML = `<b>${n} von ${list.length}</b> Häusern abgehakt
+      <span class="bar"><i style="width:${(n / list.length) * 100}%"></i></span>`;
+  });
+}
 
 /* ---------- Flächen zeichnen (Admin) ---------- */
 function startDraw(onDone) {
@@ -301,7 +523,7 @@ function renderList() {
     return `<h2>${title} (${rows.length})</h2>` + rows.map((a) => {
       const detail = a.status === 'free'
         ? (a.flyers ? `${esc(a.flyers)} Flyer` : 'Flyerzahl offen')
-        : `${esc(a.person)}${a.status === 'done' ? ' · ' + day(a.done_at) : ''}${a.shortfall ? ' · zu wenig Flyer' : ''}`;
+        : `${esc(a.person)}${a.status === 'done' ? ' · ' + day(a.done_at) : ''}${a.status === 'claimed' && a.marks.length ? ` · ${a.marks.length} Häuser abgehakt` : ''}${a.shortfall ? ' · zu wenig Flyer' : ''}`;
       return `<button type="button" class="row" data-id="${a.id}">
         <span class="badge static ${a.status}${isMine(a) ? ' mine' : ''}">${esc(a.code || '•')}${MARK[a.status]}</span>
         <span class="txt"><b>${esc(a.name)}</b><small>${detail}</small></span>
@@ -349,7 +571,7 @@ function setView(view) {
 }
 document.querySelector('.tabs').onclick = (e) => {
   const b = e.target.closest('button');
-  if (b) { closeSheet(); setView(b.dataset.view); }
+  if (b) { if (S.tracking) stopTracking(); closeSheet(); setView(b.dataset.view); }
 };
 
 /* ---------- Gebiets-Detail (Bottom Sheet) ---------- */
@@ -372,6 +594,7 @@ function closeSheet() {
 
 function renderSheet(force) {
   const sheet = $('#sheet');
+  if (sheet.dataset.kind === 'houses') return;
   if (sheet.dataset.kind === 'admin' && !force) { openAdmin(); return; }
   const a = area(S.selected);
   if (!a) { if (sheet.dataset.kind === 'area') { sheet.hidden = true; sheet.dataset.kind = ''; } return; }
@@ -420,6 +643,12 @@ function renderSheet(force) {
     ${a.shortfall ? `<p class="warn"><b>Zu wenig Flyer:</b> ${esc(a.shortfall)}</p>` : ''}
     ${place ? `<p class="pickup"><b>Abholen bei ${esc(place.label)}</b>${place.details ? `\n${linkify(esc(place.details))}` : ''}</p>` : ''}
     ${buttons}
+    ${a.geometry.type !== 'Point' && a.status !== 'free' && currentCampaign() ? `<div class="houses" data-houses>
+        <p data-count>${a.marks.length ? `<b>${a.marks.length}</b> Häuser abgehakt` : 'Häuser werden geladen …'}</p>
+        ${mine && a.status === 'claimed' && open
+          ? '<button class="btn" data-act="track">Häuser abhaken</button>'
+          : a.marks.length ? '<button class="btn small" data-act="track-view">Abgehakte Häuser zeigen</button>' : ''}
+      </div>` : ''}
     ${a.description ? `<p class="desc">${esc(a.description)}</p>` : ''}
     ${a.map_url ? `<a class="plan" href="${esc(a.map_url)}" target="_blank" rel="noopener">
         <img src="${esc(a.map_url)}" alt="Detailplan ${esc(a.name)}" loading="lazy" data-plan>
@@ -445,6 +674,8 @@ function renderSheet(force) {
     if (file && !img.dataset.retry) { img.dataset.retry = '1'; img.src = img.parentElement.href = LEGACY_PLANS + file; }
     else img.remove();
   };
+  const box = sheet.querySelector('[data-houses]');
+  if (box) houseProgress(a, box);
   if (force) sheet.scrollTop = 0;
 }
 
@@ -511,6 +742,8 @@ $('#sheet').addEventListener('click', async (e) => {
   } else if (kind === 'release') {
     if (!isMine(a) && !(await ask({ title: 'Gebiet freigeben?', text: `${a.person} hat dieses Gebiet übernommen. Bitte nur freigeben, wenn das abgesprochen ist.`, ok: 'Freigeben' }))) return;
     act({ action: 'release', id }, 'Gebiet ist wieder frei.');
+  } else if (kind === 'track' || kind === 'track-view') {
+    startTracking(a, kind === 'track');
   } else if (kind === 'reopen') {
     act({ action: 'reopen', id });
   } else if (kind === 'note-remove') {
@@ -757,11 +990,11 @@ function render() {
   renderList();
   renderSheet();
 }
-map.on('click', () => { if (!S.drawing && $('#sheet').dataset.kind === 'area') closeSheet(); });
+map.on('click', () => { if (!S.drawing && !S.tracking && $('#sheet').dataset.kind === 'area') closeSheet(); });
 
 if (!S.pw || !S.name) login(); else load();
 // Stand regelmässig nachladen, damit alle dieselbe Karte sehen.
 setInterval(() => {
-  if (!document.hidden && S.pw && !S.drawing && $('#modal').hidden) load(true);
+  if (!document.hidden && S.pw && !S.drawing && !pending.size && $('#modal').hidden) load(true);
 }, 20000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.pw && !S.drawing && $('#modal').hidden) load(true); });
