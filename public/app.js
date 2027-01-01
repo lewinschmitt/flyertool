@@ -230,6 +230,7 @@ $('#locate').onclick = () => (S.three ? locate3d() : map.locate({ setView: true,
 /* ---------- 3D-Ansicht (Basiskarte von swisstopo) ---------- */
 // Wird erst beim ersten Antippen von «3D» geladen (MapLibre, ca. 1 MB). Bearbeiten und Häuser abhaken bleiben in 2D.
 const STYLE_3D = 'https://vectortiles.geo.admin.ch/styles/ch.swisstopo.basemap.vt/style.json';
+const BUILDINGS_3D = 13.5; // ab dieser Zoomstufe stehen die Gebäude in 3D
 let map3d = null;
 let pins3d = [];
 let me3d = null;
@@ -294,13 +295,20 @@ function setup3d() {
   // Gebäude mit ihrer Höhe aus den swisstopo-Daten.
   const src = layers.find((l) => l['source-layer'] === 'building')?.source;
   if (src) {
+    // Die flachen Grundrisse nur noch in der Übersicht zeigen: darüber stehen die 3D-Gebäude, und wegen
+    // der Schrägsicht lägen Grundriss und Dach versetzt übereinander. Hausnummern schweben sonst auf den Dächern.
+    for (const l of layers) {
+      if (l['source-layer'] === 'building' || l['source-layer'] === 'building_ln') map3d.setLayerZoomRange(l.id, l.minzoom || 0, BUILDINGS_3D);
+      if (l['source-layer'] === 'housenumber') map3d.setLayoutProperty(l.id, 'visibility', 'none');
+    }
+    map3d.setLight({ anchor: 'map', position: [1.3, 225, 35], intensity: 0.45, color: '#ffffff' });
     map3d.addLayer({
-      id: 'bauten-3d', type: 'fill-extrusion', source: src, 'source-layer': 'building', minzoom: 13.5,
+      id: 'bauten-3d', type: 'fill-extrusion', source: src, 'source-layer': 'building', minzoom: BUILDINGS_3D,
       paint: {
-        'fill-extrusion-color': '#e9e3da',
+        'fill-extrusion-color': '#f1ebe1',
         'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 6],
         'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
-        'fill-extrusion-opacity': 0.9,
+        'fill-extrusion-opacity': 1,
         'fill-extrusion-vertical-gradient': true,
       },
     }, firstLabel);
