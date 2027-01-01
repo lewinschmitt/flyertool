@@ -180,6 +180,16 @@ const actions = {
               ON CONFLICT (campaign_id, area_id, building) DO UPDATE SET state = EXCLUDED.state, marked_at = now()`;
     }
   },
+  // Alle Häkchen eines Gebiets bewusst löschen: wer es gerade hat, oder Admin.
+  async marks_reset(b, role) {
+    const cid = await openCampaign(b.campaign);
+    const aid = id(b.id);
+    if (role !== 'admin') {
+      const held = await q`SELECT 1 FROM assignments WHERE campaign_id = ${cid} AND area_id = ${aid}`;
+      if (!held.length) throw new Fail(409, 'Dieses Gebiet ist nicht mehr vergeben.');
+    }
+    await q`DELETE FROM marks WHERE campaign_id = ${cid} AND area_id = ${aid}`;
+  },
   async comment(b) {
     const cid = b.campaign ? id(b.campaign, 'Kampagne') : null;
     const known = cid ? (await q`SELECT 1 FROM campaigns WHERE id = ${cid}`).length : 0;
@@ -209,10 +219,12 @@ const actions = {
             WHERE id = ${id(b.id, 'Kampagne')}`;
   },
   async campaign_remove(b) {
+    await q`DELETE FROM marks WHERE campaign_id = ${id(b.id, 'Kampagne')}`;
     await q`DELETE FROM campaigns WHERE id = ${id(b.id, 'Kampagne')}`;
   },
   async campaign_reset(b) {
     await q`DELETE FROM assignments WHERE campaign_id = ${id(b.id, 'Kampagne')}`;
+    await q`DELETE FROM marks WHERE campaign_id = ${id(b.id, 'Kampagne')}`;
   },
   async area_create(b) {
     const fields = areaFields(b);
@@ -232,6 +244,7 @@ const actions = {
     return fit.trimmed ? { notice: TRIMMED } : undefined;
   },
   async area_remove(b) {
+    await q`DELETE FROM marks WHERE area_id = ${id(b.id)}`;
     await q`DELETE FROM areas WHERE id = ${id(b.id)}`;
   },
   // Vergessene Häuser: dem Gebiet zuschlagen oder als «gehört nicht zu uns» ausblenden.
@@ -278,7 +291,7 @@ const actions = {
       : undefined;
   },
 };
-const TEAM_ACTIONS = new Set(['claim', 'done', 'reopen', 'release', 'comment', 'mark']);
+const TEAM_ACTIONS = new Set(['claim', 'done', 'reopen', 'release', 'comment', 'mark', 'marks_reset']);
 
 // ---- Aktueller Stand ----------------------------------------------------------
 async function snapshot(role, wanted, name = '') {
@@ -342,7 +355,7 @@ export default async function handler(req, res) {
       if (!TEAM_ACTIONS.has(body.action) && role !== 'admin') throw new Fail(403, 'Dafür braucht es das Admin-Passwort.');
       wanted = body.campaign ?? wanted;
       try {
-        const result = await actions[body.action](body);
+        const result = await actions[body.action](body, role);
         if (body.action === 'campaign_create') wanted = result;
         else notice = result?.notice;
       } catch (e) {

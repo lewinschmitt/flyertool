@@ -1155,11 +1155,13 @@ function renderSheet(force) {
     ${a.shortfall ? `<p class="warn"><b>Zu wenig Flyer:</b> ${esc(a.shortfall)}</p>` : ''}
     ${place ? `<p class="pickup"><b>Abholen bei ${esc(place.label)}</b>${place.details ? `\n${linkify(esc(place.details))}` : ''}</p>` : ''}
     ${buttons}
-    ${a.geometry.type !== 'Point' && a.status !== 'free' && currentCampaign() ? `<div class="houses" data-houses>
+    ${a.geometry.type !== 'Point' && (a.status !== 'free' || a.marks.length) && currentCampaign() ? `<div class="houses" data-houses>
         <p data-count>${a.marks.length ? `<b>${a.marks.length}</b> Häuser abgehakt` : 'Häuser werden geladen …'}</p>
+        ${a.status === 'free' && a.marks.length ? '<p class="hint">Von früher gespeichert – bleibt erhalten, wenn jemand das Gebiet wieder übernimmt.</p>' : ''}
         ${mine && a.status === 'claimed' && open
           ? '<button class="btn" data-act="track">Häuser abhaken</button>'
           : a.marks.length ? '<button class="btn small" data-act="track-view">Abgehakte Häuser zeigen</button>' : ''}
+        ${a.marks.length && open && ((mine && a.status === 'claimed') || S.role === 'admin') ? '<button class="btn small danger" data-act="marks-reset">Alle Häkchen zurücksetzen</button>' : ''}
       </div>` : ''}
     ${a.description ? `<p class="desc">${esc(a.description)}</p>` : ''}
     ${a.map_url ? `<a class="plan" href="${esc(a.map_url)}" target="_blank" rel="noopener">
@@ -1253,7 +1255,11 @@ $('#sheet').addEventListener('click', async (e) => {
     if (v) act({ action: 'done', id, name: S.name, distributed: v.distributed, shortfall: v.shortfall }, 'Super, vielen Dank!');
   } else if (kind === 'release') {
     if (!isMine(a) && !(await ask({ title: 'Gebiet freigeben?', text: `${a.person} hat dieses Gebiet übernommen. Bitte nur freigeben, wenn das abgesprochen ist.`, ok: 'Freigeben' }))) return;
-    act({ action: 'release', id }, 'Gebiet ist wieder frei.');
+    act({ action: 'release', id }, a.marks.length ? 'Gebiet ist wieder frei. Die abgehakten Häuser bleiben gespeichert.' : 'Gebiet ist wieder frei.');
+  } else if (kind === 'marks-reset') {
+    if (await ask({ title: 'Alle Häkchen zurücksetzen?', text: `Alle ${a.marks.length} abgehakten und markierten Häuser in ${a.code || a.name} werden wieder offen. Das lässt sich nicht rückgängig machen.`, ok: 'Zurücksetzen' })) {
+      act({ action: 'marks_reset', id }, 'Häkchen zurückgesetzt.');
+    }
   } else if (kind === 'track' || kind === 'track-view') {
     startTracking(a, kind === 'track');
   } else if (kind === 'reopen') {
