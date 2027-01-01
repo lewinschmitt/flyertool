@@ -935,7 +935,18 @@ document.querySelector('.tabs').onclick = (e) => {
 };
 
 /* ---------- Gebiets-Detail (Bottom Sheet) ---------- */
+// Schutz vor «Geisterklicks»: Beim Doppeltippen öffnet der erste Tipp das Gebiet, der zweite träfe
+// sonst die Schaltfläche, die nun unter dem Finger liegt. Frisch geöffnete Blätter und Dialoge
+// ignorieren deshalb Klicks in der ersten halben Sekunde.
+const GUARD_MS = 500;
+const justOpened = (el) => { el.dataset.opened = String(Date.now()); };
+document.addEventListener('click', (e) => {
+  const box = e.target.closest?.('#sheet, #modal');
+  if (box && Date.now() - Number(box.dataset.opened || 0) < GUARD_MS) { e.preventDefault(); e.stopPropagation(); }
+}, true);
+
 function select(id, fromList) {
+  if (S.selected !== id || $('#sheet').hidden) justOpened($('#sheet'));
   S.selected = id;
   const a = area(id);
   if (a && (fromList || S.view !== 'map')) {
@@ -1284,6 +1295,7 @@ function ask({ title, text, fields = [], ok = 'OK', cancel = 'Abbrechen', error,
       </div>
       ${extra ? `<button type="button" class="btn small link" data-extra>${esc(extra.label)}</button>` : ''}</form>`;
     modal.hidden = false;
+    justOpened(modal);
     const form = modal.firstElementChild;
     // Felder mit «when» erscheinen nur, solange die Bedingung auf die übrigen Eingaben zutrifft.
     const sync = () => {
