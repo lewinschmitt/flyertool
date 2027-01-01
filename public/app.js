@@ -118,6 +118,13 @@ map.attributionControl.setPrefix(false);
 const FAR = 13.5;
 const markFar = () => map.getContainer().classList.toggle('far', map.getZoom() < FAR);
 map.on('zoomend', markFar);
+// Letzten Kartenausschnitt merken, damit man beim nächsten Besuch dort weitermacht.
+const saveView = (lat, lng, zoom) => store.set('view', JSON.stringify([+lat.toFixed(5), +lng.toFixed(5), +zoom.toFixed(2)]));
+const savedView = (() => { try { const v = JSON.parse(store.get('view')); return Array.isArray(v) && v.length === 3 && v.every(Number.isFinite) ? v : null; } catch { return null; } })();
+if (savedView) { map.setView([savedView[0], savedView[1]], savedView[2]); S.fitted = true; }
+map.on('moveend', () => { if (!S.three) { const c = map.getCenter(); saveView(c.lat, c.lng, map.getZoom()); } });
+// Doppelklick auf ein Gebiet oder seine Marke zoomt hinein – wie überall sonst auf der Karte.
+const zoomIn = (e) => { L.DomEvent.stop(e); map.setZoomAround(e.latlng, map.getZoom() + 1); };
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
@@ -191,7 +198,7 @@ function renderMap() {
           ? { color: '#8a9285', weight: 1, fillColor: '#8a9285', fillOpacity: 0.08 }
           : { color: selected ? '#1c2416' : COLORS[a.status], weight: selected ? 4 : S.onlyFree ? 3.5 : 2.5, fillColor: COLORS[a.status], fillOpacity: a.status === 'done' || S.onlyFree ? 0.45 : 0.3 },
       });
-      if (interactive) poly.on('click', () => tap(a));
+      if (interactive) poly.on('click', () => tap(a)).on('dblclick', zoomIn);
       shapes.addLayer(poly);
     }
     bounds.extend(boundsOf(a));
@@ -208,7 +215,7 @@ function renderMap() {
         html: `<div class="pin${selected ? ' sel' : ''}${dimmed(a) ? ' dim' : ''}"><span class="badge ${a.status}${isMine(a) ? ' mine' : ''}">${esc(a.code || a.name)}${MARK[a.status]}</span></div>`,
       }),
     });
-    if (interactive) pin.on('click', () => tap(a));
+    if (interactive) pin.on('click', () => tap(a)).on('dblclick', zoomIn);
     shapes.addLayer(pin);
   }
   if (!S.fitted && bounds.isValid()) {
@@ -255,6 +262,7 @@ async function toggle3d() {
     } finally { btn.disabled = false; }
   }
   S.three = true;
+  store.set('three', '1');
   showMap3d(true);
   // Gleicher Ausschnitt wie in 2D (MapLibre zählt die Zoomstufen um eins versetzt), dann schräg von Süden.
   const c = map.getCenter();
@@ -268,6 +276,7 @@ async function toggle3d() {
     });
     map3d.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
     map3d.on('load', () => { setup3d(); render3d(); });
+    map3d.on('moveend', () => { if (S.three) { const c = map3d.getCenter(); saveView(c.lat, c.lng, map3d.getZoom() + 1); } });
     map3d.on('error', (e) => console.warn('3D', e.error?.message || e));
   } else {
     map3d.resize();
@@ -279,6 +288,7 @@ async function toggle3d() {
 }
 function leave3d() {
   S.three = false;
+  store.set('three', '');
   showMap3d(false);
   if (map3d) {
     const c = map3d.getCenter();
@@ -349,6 +359,7 @@ function render3d() {
     el.innerHTML = `<span class="badge ${dimmed(a) ? 'dim3d' : a.status}${isMine(a) ? ' mine' : ''}${a.id === S.selected ? ' sel3d' : ''}">${esc(a.code || a.name)}${MARK[a.status]}</span>`;
     el.className = 'pin3d';
     el.onclick = (e) => { e.stopPropagation(); select(a.id); };
+    el.ondblclick = (e) => { e.stopPropagation(); map3d.easeTo({ center: [c.lng, c.lat], zoom: map3d.getZoom() + 1 }); };
     const c = centerOf(a);
     return new maplibregl.Marker({ element: el }).setLngLat([c.lng, c.lat]).addTo(map3d);
   });
@@ -1310,6 +1321,8 @@ function render() {
 map.on('click', () => { if (!S.drawing && !S.tracking && !S.gaps && $('#sheet').dataset.kind === 'area') closeSheet(); });
 
 if (!S.pw || !S.name) login(); else load();
+// Wer zuletzt in 3D unterwegs war, landet wieder dort.
+if (store.get('three') === '1') toggle3d();
 // Stand regelmässig nachladen, damit alle dieselbe Karte sehen.
 setInterval(() => {
   if (!document.hidden && S.pw && !S.drawing && !S.gaps && !pending.size && $('#modal').hidden) load(true);
