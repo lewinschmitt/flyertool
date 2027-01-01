@@ -427,12 +427,12 @@ function setup3d() {
         'fill-extrusion-color': '#f1ebe1',
         'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 6],
         'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
-        'fill-extrusion-opacity': 0.8,
+        'fill-extrusion-opacity': 1,
         'fill-extrusion-vertical-gradient': true,
       },
     }, aboveGround);
   }
-  // Grenzen am Boden, unter den (leicht durchsichtigen) Gebäuden.
+  // Grenzen am Boden, unter den Gebäuden.
   map3d.addLayer({ id: 'gebiete-line', type: 'line', source: 'gebiete', layout: { 'line-join': 'round' }, paint: { 'line-color': ['get', 'line'], 'line-width': ['get', 'width'] } }, map3d.getLayer('bauten-3d') ? 'bauten-3d' : aboveGround);
   // Tippen auf die Karte schliesst nur ein offenes Gebiet; geöffnet wird über die Marken.
   map3d.on('click', () => { if ($('#sheet').dataset.kind === 'area') closeSheet(); });
