@@ -104,6 +104,8 @@ main { flex: 1; position: relative; min-height: 0; }
 .nrs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
 .nr { min-width: 44px; padding: 8px 8px; border-radius: 9px; border: 1px solid #b9c3ae; background: #fff; font-size: 14px; font-weight: 600; color: var(--ink); cursor: pointer; }
 .nr.on { background: var(--done); border-color: var(--done); color: #fff; }
+.nr.on.issue { background: #f2b705; border-color: #d9a400; color: #1c2416; }
+.nr.on.invalid { background: #d93025; border-color: #d93025; color: #fff; }
 .street-name:disabled, .nr:disabled { cursor: default; opacity: 1; }
 
 /* Tabs */
@@ -171,3 +173,6 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
   .sheet { left: auto; right: 16px; bottom: 70px; border-radius: 18px; width: 420px; max-height: calc(100dvh - 190px); margin: 0; }
   .list { max-width: 720px; margin: 0 auto; }
 }
+.flagged { margin: 6px 0 0; padding: 6px 9px; border-radius: 8px; font-size: 13px; line-height: 1.35; }
+.flagged.issue { background: #fdf1c7; }
+.flagged.invalid { background: #fbdcd9; }

@@ -162,7 +162,8 @@ const actions = {
     const cid = await openCampaign(b.campaign);
     await q`DELETE FROM assignments WHERE campaign_id = ${cid} AND area_id = ${id(b.id)}`;
   },
-  // Gebäude abhaken oder Häkchen entfernen. `buildings`: Liste von OSM-Kennungen, `on`: true/false.
+  // Gebäude abhaken oder Häkchen entfernen. `buildings`: Liste von OSM-Kennungen, `on`: true/false,
+  // `state`: done (verteilt, Standard), issue (Problem mit der Adresse) oder invalid (keine gültige Adresse).
   async mark(b) {
     const cid = await openCampaign(b.campaign);
     const aid = id(b.id);
@@ -172,8 +173,12 @@ const actions = {
     const held = await q`SELECT 1 FROM assignments WHERE campaign_id = ${cid} AND area_id = ${aid}`;
     if (!held.length) throw new Fail(409, 'Dieses Gebiet ist nicht mehr vergeben.');
     if (b.on === false) await q`DELETE FROM marks WHERE campaign_id = ${cid} AND area_id = ${aid} AND building = ANY(${list})`;
-    else await q`INSERT INTO marks (campaign_id, area_id, building)
-                 SELECT ${cid}, ${aid}, x FROM unnest(${list}::text[]) AS x ON CONFLICT DO NOTHING`;
+    else {
+      const state = ['issue', 'invalid'].includes(b.state) ? b.state : 'done';
+      await q`INSERT INTO marks (campaign_id, area_id, building, state)
+              SELECT ${cid}, ${aid}, x, ${state} FROM unnest(${list}::text[]) AS x
+              ON CONFLICT (campaign_id, area_id, building) DO UPDATE SET state = EXCLUDED.state, marked_at = now()`;
+    }
   },
   async comment(b) {
     const cid = b.campaign ? id(b.campaign, 'Kampagne') : null;
@@ -291,11 +296,13 @@ async function snapshot(role, wanted, name = '') {
       FROM comments c LEFT JOIN campaigns k ON k.id = c.campaign_id
       ORDER BY c.created_at, c.id`,
     q`SELECT id, label, details FROM pickups ORDER BY id`,
-    q`SELECT area_id, array_agg(building ORDER BY building) AS list FROM marks WHERE campaign_id = ${cid} GROUP BY area_id`,
+    q`SELECT area_id, array_agg(building ORDER BY building) AS list,
+             COALESCE(jsonb_object_agg(building, state) FILTER (WHERE state <> 'done'), '{}'::jsonb) AS flags
+      FROM marks WHERE campaign_id = ${cid} GROUP BY area_id`,
   ]);
-  const byArea = new Map(areas.map((a) => [a.id, Object.assign(a, { comments: [], marks: [] })]));
+  const byArea = new Map(areas.map((a) => [a.id, Object.assign(a, { comments: [], marks: [], flags: {} })]));
   for (const { area_id, ...c } of comments) byArea.get(area_id)?.comments.push(c);
-  for (const m of marks) { const a = byArea.get(m.area_id); if (a) a.marks = m.list; }
+  for (const m of marks) { const a = byArea.get(m.area_id); if (a) { a.marks = m.list; a.flags = m.flags; } }
   // Für «Meine Gebiete»: was dieselbe Person in den anderen Kampagnen übernommen hat –
   // zuerst laufende, dann abgeschlossene Kampagnen; innerhalb einer Kampagne Offenes vor Erledigtem.
   const elsewhere = name ? await q`

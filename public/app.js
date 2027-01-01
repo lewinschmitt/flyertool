@@ -100,7 +100,7 @@ function apply(data) {
   // Noch nicht gesendete Häkchen nicht vom Serverstand überschreiben lassen.
   if (pending.size && S.tracking) {
     const a = area(S.tracking.id);
-    if (a) { const set = marked(a); for (const [x, on] of pending) { if (on) set.add(x); else set.delete(x); } a.marks = [...set]; }
+    if (a) applyStates(a, pending);
   }
   render();
   if (S.tracking) renderTracking();
@@ -244,10 +244,11 @@ function tap(a) {
 // nicht zuerst das Blatt aufgeht, wartet der einfache Tipp kurz, ob ein zweiter folgt.
 const DOUBLE_MS = 280;
 let tapTimer = null;
-function labelTap(a, zoomIn) {
-  if (tapTimer) { clearTimeout(tapTimer); tapTimer = null; zoomIn(); return; }
-  tapTimer = setTimeout(() => { tapTimer = null; tap(a); }, DOUBLE_MS);
+function oneOrTwo(single, double) {
+  if (tapTimer) { clearTimeout(tapTimer); tapTimer = null; double(); return; }
+  tapTimer = setTimeout(() => { tapTimer = null; single(); }, DOUBLE_MS);
 }
+const labelTap = (a, zoomIn) => oneOrTwo(() => tap(a), zoomIn);
 
 const pins2d = new Map();
 // Marken beim Verschieben und Zoomen mitführen.
@@ -564,10 +565,29 @@ async function housesOf(a) {
   return list;
 }
 const marked = (a) => new Set(a?.marks || []);
+// Zustand eines Hauses: null (offen), 'done' (verteilt), 'issue' (Problem), 'invalid' (keine gültige Adresse).
+const STATES = [null, 'done', 'issue', 'invalid'];
+const STATE_STYLE = {
+  done: { color: '#2b6a12', fill: COLORS.done },
+  issue: { color: '#9a7400', fill: COLORS.claimed },
+  invalid: { color: '#8e1b12', fill: '#d93025' },
+};
+const stateOf = (a, id) => (!a?.marks?.includes(id) ? null : a.flags?.[id] || 'done');
+const nextState = (s) => STATES[(STATES.indexOf(s) + 1) % STATES.length];
+function applyStates(a, changes) {
+  const set = marked(a);
+  const flags = { ...(a.flags || {}) };
+  for (const [x, s] of changes) {
+    if (s) set.add(x); else set.delete(x);
+    if (s && s !== 'done') flags[x] = s; else delete flags[x];
+  }
+  a.marks = [...set];
+  a.flags = flags;
+}
 
 const houses = L.layerGroup().addTo(map);
 const houseRenderer = L.canvas({ padding: 0.3, tolerance: 4 });
-const pending = new Map(); // Gebäude → true/false, noch nicht gesendet
+const pending = new Map(); // Gebäude → neuer Zustand (null = offen), noch nicht gesendet
 let pendingTimer = null;
 
 async function startTracking(a, edit) {
@@ -585,7 +605,7 @@ async function startTracking(a, edit) {
   if (S.tracking?.id !== a.id) return;
   S.tracking.list = list;
   if (!list.length) toast('Für dieses Gebiet sind keine Gebäude hinterlegt.');
-  else if (edit) toast('Haus antippen = verteilt. Nochmals antippen = wieder offen.');
+  else if (edit) toast('Antippen: grün = verteilt, nochmals: gelb = Problem, nochmals: rot = keine gültige Adresse, nochmals: offen.', 6000);
   renderTracking();
 }
 function stopTracking() {
@@ -605,7 +625,10 @@ function renderTrackbar() {
   const done = marked(a);
   const total = t.list?.length;
   const n = t.list ? t.list.filter((h) => done.has(h.id)).length : done.size;
-  $('#trackText').innerHTML = `<b>${esc(a.code || a.name)}</b> · ${total == null ? 'Gebäude laden …' : `${n} von ${total} Häusern`}
+  const count = (s) => (t.list || []).filter((h) => stateOf(a, h.id) === s).length;
+  const extra = [[count('issue'), 'Problem', 'Probleme'], [count('invalid'), 'ungültig', 'ungültig']]
+    .filter(([k]) => k).map(([k, one, many]) => ` · ${k} ${k === 1 ? one : many}`).join('');
+  $('#trackText').innerHTML = `<b>${esc(a.code || a.name)}</b> · ${total == null ? 'Gebäude laden …' : `${n} von ${total} Häusern${extra}`}
     ${total ? `<span class="bar"><i style="width:${(n / total) * 100}%"></i></span>` : ''}`;
   $('#trackList').textContent = $('#sheet').dataset.kind === 'houses' ? 'Karte' : 'Strassen';
 }
@@ -615,14 +638,14 @@ function renderTracking() {
   const a = t && area(t.id);
   if (!a) { if (t) stopTracking(); return; }
   if (t.edit && !(a.status === 'claimed' && currentCampaign() && !currentCampaign().archived)) t.edit = false;
-  const done = marked(a);
   for (const h of t.list || []) {
-    const on = done.has(h.id);
+    const st = STATE_STYLE[stateOf(a, h.id)];
     const poly = L.polygon(h.ring, {
       renderer: houseRenderer, bubblingMouseEvents: false, interactive: true,
-      color: on ? '#2b6a12' : '#1c2416', weight: on ? 1 : 1.5, fillColor: on ? COLORS.done : '#ffffff', fillOpacity: on ? 0.75 : 0.55,
+      color: st ? st.color : '#1c2416', weight: st ? 1 : 1.5, fillColor: st ? st.fill : '#ffffff', fillOpacity: st ? 0.75 : 0.55,
     });
-    poly.on('click', () => tapHouse(a, h));
+    // Einmal tippen schaltet das Haus weiter, zweimal zoomt hinein (wie überall auf der Karte).
+    poly.on('click', (e) => oneOrTwo(() => tapHouse(a, h), () => map.setZoomAround(e.latlng, map.getZoom() + 1)));
     houses.addLayer(poly);
   }
   renderTrackbar();
@@ -630,20 +653,25 @@ function renderTracking() {
 }
 function tapHouse(a, h) {
   if (!S.tracking.edit) return toast(h.label || 'Gebäude ohne Adresse');
-  const on = !marked(a).has(h.id);
-  setMarks(a, [h.id], on);
-  toast(`${on ? '✓ ' : ''}${h.label || 'Gebäude ohne Adresse'}${on ? '' : ' – wieder offen'}`);
+  const next = nextState(stateOf(a, h.id));
+  setMarks(a, [h.id], next);
+  const label = h.label || 'Gebäude ohne Adresse';
+  toast({ done: `✓ ${label}`, issue: `⚠ ${label} – Problem (z. B. Briefkasten nicht zugänglich)`, invalid: `✕ ${label} – keine gültige Adresse`, null: `${label} – wieder offen` }[next]);
 }
 // Häkchen sofort zeigen, gesammelt senden (schnelles Antippen = eine Anfrage).
-function setMarks(a, ids, on) {
+// `state`: 'done', 'issue', 'invalid' oder null (wieder offen).
+function setMarks(a, ids, state) {
+  const on = !!state;
+  const wasMarked = marked(a);
+  const changes = ids.map((x) => [x, state]);
+  for (const [x, s] of changes) pending.set(x, s);
+  applyStates(a, changes);
   const set = marked(a);
-  for (const x of ids) { if (on) set.add(x); else set.delete(x); pending.set(x, on); }
-  a.marks = [...set];
   renderTracking();
   clearTimeout(pendingTimer);
   pendingTimer = setTimeout(flushMarks, 800);
   const list = S.tracking?.list;
-  if (on && list?.length && list.every((h) => set.has(h.id))) {
+  if (on && ids.some((x) => !wasMarked.has(x)) && list?.length && list.every((h) => set.has(h.id))) {
     setTimeout(async () => {
       if (await ask({ title: 'Alle Häuser abgehakt!', text: `Ist ${a.code || a.name} damit fertig verteilt?`, ok: 'Ja, weiter', cancel: 'Noch nicht' })) {
         stopTracking();
@@ -658,10 +686,10 @@ function flushMarks() {
   clearTimeout(pendingTimer);
   const id = S.tracking?.id;
   if (!pending.size || !id) return;
-  const groups = [true, false].map((on) => [on, [...pending].filter(([, v]) => v === on).map(([k]) => k)]);
+  const groups = STATES.map((s) => [s, [...pending].filter(([, v]) => v === s).map(([k]) => k)]);
   pending.clear();
-  for (const [on, buildings] of groups) {
-    if (buildings.length) api({ action: 'mark', id, buildings, on }).catch(() => {});
+  for (const [state, buildings] of groups) {
+    if (buildings.length) api({ action: 'mark', id, buildings, on: !!state, state: state || undefined }).catch(() => {});
   }
 }
 $('#trackDone').onclick = () => {
@@ -696,12 +724,12 @@ function renderHouseList() {
   sheet.hidden = false;
   sheet.innerHTML = `<div class="sheet-head"><h2>${esc(a.code || a.name)} · Strassen</h2>
       <button class="close" data-act="houses-close" aria-label="Schliessen">×</button></div>
-    ${t.edit ? '<p class="hint">Strasse antippen = alle Häuser dieser Strasse. Nummern einzeln antippen = einzelne Häuser.</p>' : ''}
+    ${t.edit ? '<p class="hint">Strasse antippen = alle Häuser dieser Strasse verteilt. Nummer antippen = grün (verteilt), nochmals = gelb (Problem), nochmals = rot (keine gültige Adresse), nochmals = offen.</p>' : ''}
     ${[...streets].sort((p, q) => (p[0] === 'Ohne Adresse') - (q[0] === 'Ohne Adresse') || p[0].localeCompare(q[0], 'de')).map(([st, rows]) => {
       const n = rows.filter((r) => done.has(r.h.id)).length;
       return `<div class="street${n === rows.length ? ' all' : ''}">
         <button type="button" class="street-name" data-street="${esc(st)}" ${t.edit ? '' : 'disabled'}><span>${n === rows.length ? '✓ ' : ''}${esc(st)}</span><small>${n}/${rows.length}</small></button>
-        <div class="nrs">${rows.map((r) => `<button type="button" class="nr${done.has(r.h.id) ? ' on' : ''}" data-house="${esc(r.h.id)}" ${t.edit ? '' : 'disabled'}>${esc(r.nr)}</button>`).join('')}</div>
+        <div class="nrs">${rows.map((r) => `<button type="button" class="nr${done.has(r.h.id) ? ' on ' + stateOf(a, r.h.id) : ''}" data-house="${esc(r.h.id)}" ${t.edit ? '' : 'disabled'}>${esc(r.nr)}</button>`).join('')}</div>
       </div>`;
     }).join('')}`;
   sheet.scrollTop = y;
@@ -716,11 +744,14 @@ $('#sheet').addEventListener('click', (e) => {
   if (!S.tracking.edit) return;
   const nr = e.target.closest('[data-house]');
   const st = e.target.closest('[data-street]');
-  if (nr) setMarks(a, [nr.dataset.house], !marked(a).has(nr.dataset.house));
+  if (nr) setMarks(a, [nr.dataset.house], nextState(stateOf(a, nr.dataset.house)));
   else if (st) {
+    // Ganze Strasse: offene Häuser werden verteilt; sind alle erledigt, wird sie wieder geleert.
+    // Gelb oder rot markierte Häuser bleiben dabei, wie sie sind.
     const ids = $('#sheet')._streets.get(st.dataset.street).map((r) => r.h.id);
-    const all = ids.every((x) => marked(a).has(x));
-    setMarks(a, ids, !all);
+    const open = ids.filter((x) => !marked(a).has(x));
+    if (open.length) setMarks(a, open, 'done');
+    else setMarks(a, ids.filter((x) => stateOf(a, x) === 'done'), null);
   }
 });
 // Fortschritt im Gebietsblatt; die Gesamtzahl kommt nach, sobald die Gebäude geladen sind.
@@ -729,8 +760,16 @@ function houseProgress(a, box) {
     if (!box.isConnected || !list.length) { if (box.isConnected && !list.length) box.remove(); return; }
     const done = marked(a);
     const n = list.filter((h) => done.has(h.id)).length;
+    // Gelb und rot markierte Adressen aufführen, damit sie jemand nachprüfen kann.
+    const flagged = (state, title) => {
+      const hs = list.filter((h) => stateOf(a, h.id) === state);
+      return hs.length ? `<p class="flagged ${state}"><b>${title} (${hs.length}):</b> ${hs.map((h) => esc(h.label || 'ohne Adresse')).join('; ')}</p>` : '';
+    };
     box.querySelector('[data-count]').innerHTML = `<b>${n} von ${list.length}</b> Häusern abgehakt
       <span class="bar"><i style="width:${(n / list.length) * 100}%"></i></span>`;
+    box.querySelectorAll('.flagged').forEach((el) => el.remove());
+    box.querySelector('[data-count]').insertAdjacentHTML('afterend',
+      flagged('issue', 'Problem, z. B. Briefkasten nicht zugänglich') + flagged('invalid', 'Keine gültige Adresse'));
   });
 }
 
@@ -1451,12 +1490,12 @@ async function needName() {
 }
 
 let toastTimer;
-function toast(message) {
+function toast(message, ms = 3500) {
   const t = $('#toast');
   t.textContent = message;
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, 3500);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
 
 /* ---------- Start ---------- */
