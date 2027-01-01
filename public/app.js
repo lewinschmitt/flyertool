@@ -146,8 +146,11 @@ function centerOf(a) {
   const g = a.geometry;
   if (g.type === 'Point') return L.latLng(g.coordinates[1], g.coordinates[0]);
   const ring = ringsOf(g).sort((p, q) => Math.abs(ringArea(q)) - Math.abs(ringArea(p)))[0];
-  const area = ring ? ringArea(ring) : 0;
-  if (!area) return L.geoJSON(g).getBounds().getCenter();
+  return (ring && ringLabel(ring)) || L.geoJSON(g).getBounds().getCenter();
+}
+function ringLabel(ring) {
+  const area = ringArea(ring);
+  if (!area) return null;
   let x = 0, y = 0;
   const cuts = [];
   ring.forEach((p, i) => {
@@ -167,6 +170,48 @@ function centerOf(a) {
     if (!best || cuts[i + 1] - cuts[i] > best[1] - best[0]) best = [cuts[i], cuts[i + 1]];
   }
   return L.latLng(y, best ? (best[0] + best[1]) / 2 : x);
+}
+// Ring an einem konvexen Vieleck abschneiden (Sutherland-Hodgman), beides als [lng, lat].
+function clipRing(ring, clip) {
+  const sign = Math.sign(ringArea(clip)) || 1;
+  const inside = (p, a, b) => sign * ((b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])) >= 0;
+  const cut = (p, q, a, b) => {
+    const [x1, y1] = p, [x2, y2] = q, [x3, y3] = a, [x4, y4] = b;
+    const d = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4) || 1e-12;
+    const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / d;
+    return [x1 + t * (x2 - x1), y1 + t * (y2 - y1)];
+  };
+  let out = ring;
+  for (let i = 0; i < clip.length && out.length; i += 1) {
+    const a = clip[i], b = clip[(i + 1) % clip.length];
+    const input = out;
+    out = [];
+    for (let j = 0; j < input.length; j += 1) {
+      const p = input[j], q = input[(j + 1) % input.length];
+      if (inside(q, a, b)) { if (!inside(p, a, b)) out.push(cut(p, q, a, b)); out.push(q); }
+      else if (inside(p, a, b)) out.push(cut(p, q, a, b));
+    }
+  }
+  return out;
+}
+// Wo die Marke eines Gebiets steht: in der Mitte des Teils, der gerade zu sehen ist. So weiss man auch
+// nah herangezoomt immer, in welchem Gebiet man sich befindet. `view`: sichtbarer Ausschnitt als Vieleck.
+function labelPoint(a, view) {
+  if (a.geometry.type === 'Point' || !view) return centerOf(a);
+  const pieces = ringsOf(a.geometry).map((r) => clipRing(r.slice(0, -1), view)).filter((r) => r.length > 2);
+  if (!pieces.length) return centerOf(a);
+  const best = pieces.sort((p, q) => Math.abs(ringArea(q)) - Math.abs(ringArea(p)))[0];
+  return ringLabel([...best, best[0]]) || centerOf(a);
+}
+// Sichtbarer Teil der 2D-Karte ohne die Ränder, die von Legende, Knöpfen und Blatt verdeckt sind.
+function view2d() {
+  const { x: w, y: h } = map.getSize();
+  const sheet = $('#sheet');
+  const covered = sheet.hidden ? 0 : Math.max(0, map.getContainer().getBoundingClientRect().bottom - sheet.getBoundingClientRect().top);
+  const top = 100, bottom = Math.min(h - 140, 30 + covered), side = 28;
+  if (w < 120 || h - top - bottom < 60) return null;
+  return [[side, top], [w - side, top], [w - side, h - bottom], [side, h - bottom]]
+    .map(([x, y]) => { const ll = map.containerPointToLatLng([x, y]); return [ll.lng, ll.lat]; });
 }
 const boundsOf = (a) => (a.geometry.type === 'Point' ? L.latLngBounds([centerOf(a)]) : L.geoJSON(a.geometry).getBounds());
 // Gebiet ins Bild holen: Flächen ganz zeigen, Punkte in der Nähe.
@@ -195,9 +240,31 @@ function tap(a) {
   if (looksSmall(a)) focus(a, 14.5);
   else select(a.id);
 }
+// Einmal auf die Marke tippen öffnet das Gebiet (siehe tap), zweimal zoomt hinein. Damit beim Doppeltippen
+// nicht zuerst das Blatt aufgeht, wartet der einfache Tipp kurz, ob ein zweiter folgt.
+const DOUBLE_MS = 280;
+let tapTimer = null;
+function labelTap(a, zoomIn) {
+  if (tapTimer) { clearTimeout(tapTimer); tapTimer = null; zoomIn(); return; }
+  tapTimer = setTimeout(() => { tapTimer = null; tap(a); }, DOUBLE_MS);
+}
 
+const pins2d = new Map();
+// Marken beim Verschieben und Zoomen mitführen.
+let placing = 0;
+function placeLabels() {
+  if (placing) return;
+  placing = requestAnimationFrame(() => {
+    placing = 0;
+    const view = view2d();
+    for (const [id, pin] of pins2d) { const a = area(id); if (a) pin.setLatLng(labelPoint(a, view)); }
+  });
+}
+map.on('move zoom resize', placeLabels);
 function renderMap() {
   shapes.clearLayers();
+  pins2d.clear();
+  const view = view2d();
   const interactive = !S.drawing && !S.tracking && !S.gaps;
   // Filter «Nur freie»: vergebene und verteilte Gebiete treten in den Hintergrund (bleiben aber antippbar).
   const dimmed = (a) => S.onlyFree && a.status !== 'free' && a.id !== S.selected;
@@ -205,21 +272,19 @@ function renderMap() {
   for (const a of S.areas) {
     const selected = a.id === S.selected;
     if (a.geometry.type !== 'Point') {
+      // Die Fläche selbst reagiert nicht auf Tippen – geöffnet wird ein Gebiet über seine Marke.
       const poly = L.geoJSON(a.geometry, {
-        interactive,
-        // Ohne dies würde der Klick zur Karte weiterwandern und das eben geöffnete Gebiet gleich wieder schliessen.
-        bubblingMouseEvents: false,
+        interactive: false,
         style: S.tracking ? { color: COLORS[a.status], weight: a.id === S.tracking.id ? 3 : 1.5, fill: false, opacity: a.id === S.tracking.id ? 0.9 : 0.4 }
           : dimmed(a)
           ? { color: '#8a9285', weight: 1, fillColor: '#8a9285', fillOpacity: 0.08 }
           : { color: selected ? '#1c2416' : COLORS[a.status], weight: selected ? 4 : S.onlyFree ? 3.5 : 2.5, fillColor: COLORS[a.status], fillOpacity: a.status === 'done' || S.onlyFree ? 0.45 : 0.3 },
       });
-      if (interactive) poly.on('click', () => tap(a)).on('dblclick', swallow);
       shapes.addLayer(poly);
     }
     bounds.extend(boundsOf(a));
     if (S.tracking || S.gaps) continue;
-    const c = centerOf(a);
+    const c = labelPoint(a, view);
     const pin = L.marker(c, {
       interactive,
       keyboard: false,
@@ -231,7 +296,10 @@ function renderMap() {
         html: `<div class="pin${selected ? ' sel' : ''}${dimmed(a) ? ' dim' : ''}"><span class="badge ${a.status}${isMine(a) ? ' mine' : ''}">${esc(a.code || a.name)}${MARK[a.status]}</span></div>`,
       }),
     });
-    if (interactive) pin.on('click', () => tap(a)).on('dblclick', swallow);
+    if (interactive) {
+      pin.on('click', (e) => labelTap(a, () => map.setZoomAround(e.latlng, map.getZoom() + 1))).on('dblclick', swallow);
+    }
+    pins2d.set(a.id, pin);
     shapes.addLayer(pin);
   }
   if (!S.fitted && bounds.isValid()) {
@@ -333,6 +401,14 @@ function leave3d() {
 function setup3d() {
   const layers = map3d.getStyle().layers;
   const firstLabel = layers.find((l) => l.type === 'symbol')?.id;
+  // Gebäude kommen über alle Flächen und Strassen (aber unter die Beschriftungen): Strassen verschwinden
+  // so hinter den Häusern, Bäume und andere Bodensymbole ebenfalls.
+  const lastGround = layers.reduce((m, l, i) => ((l.type === 'fill' || l.type === 'line') && !/hazard/.test(l.id) ? i : m), 0);
+  const aboveGround = layers.slice(lastGround + 1).find((l) => l.type === 'symbol')?.id;
+  // Schrift steht zur Betrachterin hin aufrecht, statt flach auf dem Boden zu liegen – auch bei starker Neigung lesbar.
+  for (const l of layers) {
+    if (l.type === 'symbol' && l.layout?.['text-field']) map3d.setLayoutProperty(l.id, 'text-pitch-alignment', 'viewport');
+  }
   map3d.addSource('gebiete', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
   map3d.addLayer({ id: 'gebiete-fill', type: 'fill', source: 'gebiete', paint: { 'fill-color': ['get', 'color'], 'fill-opacity': ['get', 'opacity'] } }, firstLabel);
   // Gebäude mit ihrer Höhe aus den swisstopo-Daten.
@@ -351,22 +427,36 @@ function setup3d() {
         'fill-extrusion-color': '#f1ebe1',
         'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 6],
         'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
-        'fill-extrusion-opacity': 1,
+        'fill-extrusion-opacity': 0.8,
         'fill-extrusion-vertical-gradient': true,
       },
-    }, firstLabel);
+    }, aboveGround);
   }
-  // Grenzen über den Gebäuden, damit die Gebiete auch zwischen hohen Häusern erkennbar bleiben.
-  map3d.addLayer({ id: 'gebiete-line', type: 'line', source: 'gebiete', layout: { 'line-join': 'round' }, paint: { 'line-color': ['get', 'line'], 'line-width': ['get', 'width'] } }, firstLabel);
-  map3d.on('click', 'gebiete-fill', (e) => {
-    e.originalEvent.handled = true;
-    const a = area(e.features[0]?.properties.id);
-    if (a) tap(a);
+  // Grenzen am Boden, unter den (leicht durchsichtigen) Gebäuden.
+  map3d.addLayer({ id: 'gebiete-line', type: 'line', source: 'gebiete', layout: { 'line-join': 'round' }, paint: { 'line-color': ['get', 'line'], 'line-width': ['get', 'width'] } }, map3d.getLayer('bauten-3d') ? 'bauten-3d' : aboveGround);
+  // Tippen auf die Karte schliesst nur ein offenes Gebiet; geöffnet wird über die Marken.
+  map3d.on('click', () => { if ($('#sheet').dataset.kind === 'area') closeSheet(); });
+  map3d.on('move', placeLabels3d);
+}
+function view3d() {
+  const c = map3d.getContainer();
+  const w = c.clientWidth, h = c.clientHeight;
+  const sheet = $('#sheet');
+  const covered = sheet.hidden ? 0 : Math.max(0, c.getBoundingClientRect().bottom - sheet.getBoundingClientRect().top);
+  // Oben liegt bei starker Neigung der Horizont – dort keine Marken.
+  const top = Math.max(100, h * (map3d.getPitch() > 40 ? 0.3 : 0.15)), bottom = Math.min(h - 140, 30 + covered), side = 28;
+  if (h - top - bottom < 60) return null;
+  return [[side, top], [w - side, top], [w - side, h - bottom], [side, h - bottom]]
+    .map(([x, y]) => { const ll = map3d.unproject([x, y]); return [ll.lng, ll.lat]; });
+}
+let placing3d = 0;
+function placeLabels3d() {
+  if (placing3d) return;
+  placing3d = requestAnimationFrame(() => {
+    placing3d = 0;
+    const view = view3d();
+    for (const m of pins3d) { const a = area(m._areaId); if (a) { const c = labelPoint(a, view); m.setLngLat([c.lng, c.lat]); } }
   });
-  map3d.on('dblclick', 'gebiete-fill', (e) => e.preventDefault());
-  map3d.on('click', (e) => { if (!e.originalEvent.handled && $('#sheet').dataset.kind === 'area') closeSheet(); });
-  map3d.on('mouseenter', 'gebiete-fill', () => { map3d.getCanvas().style.cursor = 'pointer'; });
-  map3d.on('mouseleave', 'gebiete-fill', () => { map3d.getCanvas().style.cursor = ''; });
 }
 function render3d() {
   if (!map3d || !map3d.getSource('gebiete')) return;
@@ -388,14 +478,17 @@ function render3d() {
     }),
   });
   pins3d.forEach((m) => m.remove());
+  const view = view3d();
   pins3d = S.areas.map((a) => {
     const el = document.createElement('div');
     el.innerHTML = `<span class="badge ${dimmed(a) ? 'dim3d' : a.status}${isMine(a) ? ' mine' : ''}${a.id === S.selected ? ' sel3d' : ''}">${esc(a.code || a.name)}${MARK[a.status]}</span>`;
     el.className = 'pin3d';
-    el.onclick = (e) => { e.stopPropagation(); tap(a); };
+    const c = labelPoint(a, view);
+    const marker = new maplibregl.Marker({ element: el }).setLngLat([c.lng, c.lat]).addTo(map3d);
+    marker._areaId = a.id;
+    el.onclick = (e) => { e.stopPropagation(); labelTap(a, () => map3d.easeTo({ center: marker.getLngLat(), zoom: map3d.getZoom() + 1 })); };
     el.ondblclick = (e) => e.stopPropagation();
-    const c = centerOf(a);
-    return new maplibregl.Marker({ element: el }).setLngLat([c.lng, c.lat]).addTo(map3d);
+    return marker;
   });
 }
 function focus3d(a) {
@@ -955,10 +1048,13 @@ function select(id, fromList) {
   }
   renderMap();
   renderSheet(true);
+  placeLabels();
+  if (S.three) placeLabels3d();
 }
 function closeSheet() {
   S.selected = null;
   $('#sheet').hidden = true;
+  setTimeout(() => { placeLabels(); if (S.three) placeLabels3d(); });
   $('#sheet').dataset.kind = '';
   renderMap();
 }
