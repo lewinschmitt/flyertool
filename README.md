@@ -6,7 +6,7 @@ Koordiniert, wer in welchem Gebiet Flyer verteilt – mit Karte, mehreren parall
 
 - **Karte und Liste** aller Gebiete: pink = frei, gelb = vergeben, grün = verteilt
 - **Filter «Nur freie Gebiete»** auf Karte und Liste: hebt hervor, was noch niemand übernommen hat; alles andere tritt in den Hintergrund
-- **Die Karte merkt sich den letzten Ausschnitt** (auch ob 2D oder 3D) und öffnet beim nächsten Besuch wieder dort. Doppelklick auf ein Gebiet zoomt hinein.
+- **Die Karte merkt sich den letzten Ausschnitt** (auch ob 2D oder 3D) und öffnet beim nächsten Besuch wieder dort; «Ausloggen» setzt ihn zurück. **Antippen eines Gebiets** hängt von seiner Grösse auf dem Bildschirm ab: Ist es noch klein (unter ca. 80 Pixel), zoomt die Karte dorthin; ist es gut zu erkennen, öffnen sich seine Angaben. Doppeltippen zählt wie einmal Antippen.
 - **Kampagnen-Umschalter** oben: jede Kampagne hat ihren eigenen Verteilstand, die Gebiete bleiben dieselben
 - **Für Freiwillige**: Link öffnen, Name + Team-Passwort (einmalig), Gebiet antippen, «Ich übernehme dieses Gebiet», später «Fertig verteilt»
 - **Beim Übernehmen** fragt das Tool, wie viele Flyer jemand nimmt und woher sie kommen: «Ich habe die Flyer schon» oder Abholung bei einem der Abholorte, mit Wunschtermin. Die Abholorte (Name, Adresse, Kontakt) legst du unter «Verwalten» an; dort stehen auch die offenen Abholungen pro Ort.

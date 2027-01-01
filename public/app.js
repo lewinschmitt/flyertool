@@ -123,8 +123,9 @@ const saveView = (lat, lng, zoom) => store.set('view', JSON.stringify([+lat.toFi
 const savedView = (() => { try { const v = JSON.parse(store.get('view')); return Array.isArray(v) && v.length === 3 && v.every(Number.isFinite) ? v : null; } catch { return null; } })();
 if (savedView) { map.setView([savedView[0], savedView[1]], savedView[2]); S.fitted = true; }
 map.on('moveend', () => { if (!S.three) { const c = map.getCenter(); saveView(c.lat, c.lng, map.getZoom()); } });
-// Doppelklick auf ein Gebiet oder seine Marke zoomt hinein – wie überall sonst auf der Karte.
-const zoomIn = (e) => { L.DomEvent.stop(e); map.setZoomAround(e.latlng, map.getZoom() + 1); };
+// Doppeltippen auf ein Gebiet zählt wie einmal Antippen (siehe tap): kein zusätzliches Zoomen,
+// das sich mit dem Öffnen der Angaben in die Quere käme.
+const swallow = (e) => L.DomEvent.stop(e);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
@@ -175,8 +176,23 @@ function focus(a, minZoom) {
   else map.fitBounds(boundsOf(a), { maxZoom: 16, paddingTopLeft: [24, 24], paddingBottomRight: [24, Math.round(map.getSize().y * 0.45)] });
 }
 
+// Antippen: Ist das Gebiet auf dem Bildschirm noch klein, will man näher heran; ist es gut
+// zu erkennen, will man die Angaben sehen. Massgeblich ist die sichtbare Grösse, nicht die Zoomstufe.
+const SMALL_PX = 80;
+function looksSmall(a) {
+  if (a.geometry.type === 'Point') return map.getZoom() < FAR;
+  if (S.three && map3d) {
+    const b = boundsOf(a);
+    const pts = [[b.getWest(), b.getSouth()], [b.getEast(), b.getNorth()], [b.getWest(), b.getNorth()], [b.getEast(), b.getSouth()]].map((p) => map3d.project(p));
+    return Math.max(...pts.map((p) => p.x)) - Math.min(...pts.map((p) => p.x)) < SMALL_PX
+      && Math.max(...pts.map((p) => p.y)) - Math.min(...pts.map((p) => p.y)) < SMALL_PX;
+  }
+  const b = boundsOf(a);
+  const ne = map.latLngToContainerPoint(b.getNorthEast()), sw = map.latLngToContainerPoint(b.getSouthWest());
+  return Math.abs(ne.x - sw.x) < SMALL_PX && Math.abs(ne.y - sw.y) < SMALL_PX;
+}
 function tap(a) {
-  if (map.getZoom() < FAR) focus(a, 14.5);
+  if (looksSmall(a)) focus(a, 14.5);
   else select(a.id);
 }
 
@@ -198,7 +214,7 @@ function renderMap() {
           ? { color: '#8a9285', weight: 1, fillColor: '#8a9285', fillOpacity: 0.08 }
           : { color: selected ? '#1c2416' : COLORS[a.status], weight: selected ? 4 : S.onlyFree ? 3.5 : 2.5, fillColor: COLORS[a.status], fillOpacity: a.status === 'done' || S.onlyFree ? 0.45 : 0.3 },
       });
-      if (interactive) poly.on('click', () => tap(a)).on('dblclick', zoomIn);
+      if (interactive) poly.on('click', () => tap(a)).on('dblclick', swallow);
       shapes.addLayer(poly);
     }
     bounds.extend(boundsOf(a));
@@ -215,7 +231,7 @@ function renderMap() {
         html: `<div class="pin${selected ? ' sel' : ''}${dimmed(a) ? ' dim' : ''}"><span class="badge ${a.status}${isMine(a) ? ' mine' : ''}">${esc(a.code || a.name)}${MARK[a.status]}</span></div>`,
       }),
     });
-    if (interactive) pin.on('click', () => tap(a)).on('dblclick', zoomIn);
+    if (interactive) pin.on('click', () => tap(a)).on('dblclick', swallow);
     shapes.addLayer(pin);
   }
   if (!S.fitted && bounds.isValid()) {
@@ -245,6 +261,11 @@ const loadAsset = (tag, attrs) => new Promise((ok, fail) => {
   const el = Object.assign(document.createElement(tag), attrs, { onload: ok, onerror: fail });
   document.head.append(el);
 });
+const busy3d = (on) => {
+  const btn = $('#view3d');
+  btn.classList.toggle('busy', on);
+  btn.setAttribute('aria-busy', on);
+};
 const showMap3d = (on) => {
   $('#map3d').hidden = !on;
   $('#view3d').textContent = on ? '2D' : '3D';
@@ -253,13 +274,15 @@ const showMap3d = (on) => {
 async function toggle3d() {
   if (S.three) return leave3d();
   const btn = $('#view3d');
+  if (btn.classList.contains('busy')) return;
   if (!window.maplibregl) {
-    btn.disabled = true;
+    busy3d(true);
     try {
       await Promise.all([loadAsset('link', { rel: 'stylesheet', href: 'vendor/maplibre-gl.css' }), loadAsset('script', { src: 'vendor/maplibre-gl.js' })]);
     } catch {
+      busy3d(false);
       return toast('Die 3D-Ansicht konnte nicht geladen werden.');
-    } finally { btn.disabled = false; }
+    }
   }
   S.three = true;
   store.set('three', '1');
@@ -275,7 +298,17 @@ async function toggle3d() {
       transformRequest: (url) => ({ url: url.replace(/\/\/vectortiles\d\.geo\.admin\.ch\//, '//vectortiles.geo.admin.ch/') }),
     });
     map3d.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
+    busy3d(true);
     map3d.on('load', () => { setup3d(); render3d(); });
+    // Drehen, bis Karte und Gebäude im Bild geladen sind.
+    map3d.once('idle', () => busy3d(false));
+    let warned = false;
+    map3d.on('error', () => {
+      if (warned || map3d.isStyleLoaded()) return;
+      warned = true;
+      busy3d(false);
+      toast('Die 3D-Karte von swisstopo ist gerade nicht erreichbar.');
+    });
     map3d.on('moveend', () => { if (S.three) { const c = map3d.getCenter(); saveView(c.lat, c.lng, map3d.getZoom() + 1); } });
     map3d.on('error', (e) => console.warn('3D', e.error?.message || e));
   } else {
@@ -328,8 +361,9 @@ function setup3d() {
   map3d.on('click', 'gebiete-fill', (e) => {
     e.originalEvent.handled = true;
     const a = area(e.features[0]?.properties.id);
-    if (a) select(a.id);
+    if (a) tap(a);
   });
+  map3d.on('dblclick', 'gebiete-fill', (e) => e.preventDefault());
   map3d.on('click', (e) => { if (!e.originalEvent.handled && $('#sheet').dataset.kind === 'area') closeSheet(); });
   map3d.on('mouseenter', 'gebiete-fill', () => { map3d.getCanvas().style.cursor = 'pointer'; });
   map3d.on('mouseleave', 'gebiete-fill', () => { map3d.getCanvas().style.cursor = ''; });
@@ -358,8 +392,8 @@ function render3d() {
     const el = document.createElement('div');
     el.innerHTML = `<span class="badge ${dimmed(a) ? 'dim3d' : a.status}${isMine(a) ? ' mine' : ''}${a.id === S.selected ? ' sel3d' : ''}">${esc(a.code || a.name)}${MARK[a.status]}</span>`;
     el.className = 'pin3d';
-    el.onclick = (e) => { e.stopPropagation(); select(a.id); };
-    el.ondblclick = (e) => { e.stopPropagation(); map3d.easeTo({ center: [c.lng, c.lat], zoom: map3d.getZoom() + 1 }); };
+    el.onclick = (e) => { e.stopPropagation(); tap(a); };
+    el.ondblclick = (e) => e.stopPropagation();
     const c = centerOf(a);
     return new maplibregl.Marker({ element: el }).setLngLat([c.lng, c.lat]).addTo(map3d);
   });
@@ -1294,7 +1328,7 @@ async function login(error) {
 }
 // Ausloggen: Passwort und Name auf diesem Gerät vergessen und neu starten.
 function logout() {
-  for (const key of ['pw', 'name', 'campaign']) store.set(key, '');
+  for (const key of ['pw', 'name', 'campaign', 'view', 'three']) store.set(key, '');
   location.replace(location.pathname);
 }
 async function needName() {

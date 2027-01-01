@@ -75,6 +75,9 @@ main { flex: 1; position: relative; min-height: 0; }
 .fab { position: absolute; right: 10px; bottom: 34px; z-index: 2; width: 46px; height: 46px; border-radius: 50%; border: 0; background: #fff; color: var(--green); box-shadow: 0 1px 6px rgba(0,0,0,.3); cursor: pointer; display: grid; place-items: center; }
 .fab-3d { bottom: 90px; font-weight: 800; font-size: 15px; }
 .fab:disabled { opacity: .6; }
+.fab-3d.busy { color: transparent; }
+.fab-3d.busy::after { content: ''; position: absolute; width: 20px; height: 20px; border-radius: 50%; border: 3px solid #cfd8c4; border-top-color: var(--green); animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 #map3d { position: absolute; inset: 0; z-index: 1; background: #e8ece3; }
 #map3d[hidden] { display: none; }
 .pin3d { cursor: pointer; }
