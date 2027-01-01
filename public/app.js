@@ -702,14 +702,10 @@ $('#trackList').onclick = () => {
   renderHouseList();
 };
 
-// Liste nach Strassen: ganze Strasse oder einzelne Hausnummern abhaken.
-function renderHouseList() {
-  const t = S.tracking;
-  const a = t && area(t.id);
-  if (!a || !t.list) return;
-  const done = marked(a);
+// Häuser nach Strassen: Map Strasse → [{ h, nr }]. Ein Haus mit mehreren Nummern derselben Strasse wird zu «12/14».
+function streetsOf(list) {
   const streets = new Map();
-  for (const h of t.list) {
+  for (const h of list) {
     const adr = addresses(h.label || '');
     for (const [st, nr] of adr.length ? adr : [['Ohne Adresse', '•']]) {
       if (!streets.has(st)) streets.set(st, []);
@@ -718,6 +714,17 @@ function renderHouseList() {
       else row.find((x) => x.h === h).nr += `/${nr}`;
     }
   }
+  return streets;
+}
+const streetOrder = (p, q) => (p[0] === 'Ohne Adresse') - (q[0] === 'Ohne Adresse') || p[0].localeCompare(q[0], 'de');
+
+// Liste nach Strassen: ganze Strasse oder einzelne Hausnummern abhaken.
+function renderHouseList() {
+  const t = S.tracking;
+  const a = t && area(t.id);
+  if (!a || !t.list) return;
+  const done = marked(a);
+  const streets = streetsOf(t.list);
   const sheet = $('#sheet');
   const y = sheet.dataset.kind === 'houses' ? sheet.scrollTop : 0;
   sheet.dataset.kind = 'houses';
@@ -725,7 +732,7 @@ function renderHouseList() {
   sheet.innerHTML = `<div class="sheet-head"><h2>${esc(a.code || a.name)} · Strassen</h2>
       <button class="close" data-act="houses-close" aria-label="Schliessen">×</button></div>
     ${t.edit ? '<p class="hint">Strasse antippen = alle Häuser dieser Strasse verteilt. Nummer antippen = grün (verteilt), nochmals = gelb (Problem), nochmals = rot (keine gültige Adresse), nochmals = offen.</p>' : ''}
-    ${[...streets].sort((p, q) => (p[0] === 'Ohne Adresse') - (q[0] === 'Ohne Adresse') || p[0].localeCompare(q[0], 'de')).map(([st, rows]) => {
+    ${[...streets].sort(streetOrder).map(([st, rows]) => {
       const n = rows.filter((r) => done.has(r.h.id)).length;
       return `<div class="street${n === rows.length ? ' all' : ''}">
         <button type="button" class="street-name" data-street="${esc(st)}" ${t.edit ? '' : 'disabled'}><span>${n === rows.length ? '✓ ' : ''}${esc(st)}</span><small>${n}/${rows.length}</small></button>
@@ -772,6 +779,224 @@ function houseProgress(a, box) {
       flagged('issue', 'Problem, z. B. Briefkasten nicht zugänglich') + flagged('invalid', 'Keine gültige Adresse'));
   });
 }
+
+/* ---------- PDF zum Ausdrucken (A4) ---------- */
+// Pro Gebiet zwei Seiten: die Karte (OpenStreetMap, Umgebung abgeschwächt) und die Strassen mit Hausnummern
+// zum Abhaken auf Papier. Die PDF-Bibliothek (jsPDF, ca. 360 kB) wird erst beim ersten Export geladen.
+const A4 = { w: 210, h: 297, m: 12 };
+const TILE = 256;
+const worldPx = (lat, lng, z) => {
+  const n = TILE * 2 ** z, r = (lat * Math.PI) / 180;
+  return [((lng + 180) / 360) * n, ((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * n];
+};
+const loadTile = (z, x, y) => new Promise((ok) => {
+  const n = 2 ** z;
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => ok(img);
+  img.onerror = () => ok(null);
+  img.src = `https://tile.openstreetmap.org/${z}/${((x % n) + n) % n}/${y}.png`;
+});
+// Kartenbild für einen Rahmen von w × h mm. Zoomstufe so, dass ein Kartenpixel 0.13–0.26 mm misst:
+// Strassennamen bleiben gedruckt lesbar und das Gebiet passt ganz hinein.
+async function mapImage(a, w, h) {
+  const b = boundsOf(a).pad(0.04);
+  let z = 18, s;
+  for (; z > 12; z -= 1) {
+    const [x0, y0] = worldPx(b.getNorth(), b.getWest(), z), [x1, y1] = worldPx(b.getSouth(), b.getEast(), z);
+    s = Math.min(w / (x1 - x0), h / (y1 - y0));
+    if (s >= 0.13) break;
+  }
+  const c = b.getCenter();
+  const [cx, cy] = worldPx(c.lat, c.lng, z);
+  const W = Math.round(w / s), H = Math.round(h / s);
+  const left = cx - W / 2, top = cy - H / 2;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#f2efe9';
+  g.fillRect(0, 0, W, H);
+  const jobs = [];
+  for (let tx = Math.floor(left / TILE); tx <= Math.floor((left + W) / TILE); tx += 1) {
+    for (let ty = Math.floor(top / TILE); ty <= Math.floor((top + H) / TILE); ty += 1) jobs.push([tx, ty]);
+  }
+  const imgs = [];
+  for (let i = 0; i < jobs.length; i += 6) { // höchstens 6 Kacheln gleichzeitig laden
+    imgs.push(...(await Promise.all(jobs.slice(i, i + 6).map(([tx, ty]) => loadTile(z, tx, ty)))));
+  }
+  jobs.forEach(([tx, ty], i) => { if (imgs[i]) g.drawImage(imgs[i], Math.round(tx * TILE - left), Math.round(ty * TILE - top)); });
+  const path = (geom) => {
+    const p = new Path2D();
+    for (const poly of geom.type === 'Polygon' ? [geom.coordinates] : geom.coordinates) {
+      for (const ring of poly) {
+        ring.forEach(([lng, lat], i) => { const [x, y] = worldPx(lat, lng, z); p[i ? 'lineTo' : 'moveTo'](x - left, y - top); });
+        p.closePath();
+      }
+    }
+    return p;
+  };
+  const own = path(a.geometry);
+  // Alles ausserhalb des Gebiets aufhellen, damit das Gebiet heraussticht.
+  g.save();
+  const outside = new Path2D();
+  outside.rect(0, 0, W, H);
+  outside.addPath(own);
+  g.fillStyle = 'rgba(255,255,255,0.55)';
+  g.fill(outside, 'evenodd');
+  g.restore();
+  // Nachbargebiete fein mit ihrem Kürzel.
+  g.lineJoin = 'round';
+  for (const o of S.areas) {
+    if (o.id === a.id || o.geometry.type === 'Point') continue;
+    g.strokeStyle = 'rgba(90,100,85,0.8)'; g.lineWidth = 1.5; g.setLineDash([6, 4]);
+    g.stroke(path(o.geometry));
+  }
+  g.setLineDash([]);
+  g.strokeStyle = COLORS.free; g.lineWidth = 5;
+  g.stroke(own);
+  g.font = 'bold 22px system-ui, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  for (const o of S.areas) {
+    if (o.id === a.id || o.geometry.type === 'Point' || !o.code) continue;
+    const p = centerOf(o), [x, y] = worldPx(p.lat, p.lng, z);
+    if (x < left + 20 || x > left + W - 20 || y < top + 20 || y > top + H - 20) continue;
+    g.fillStyle = 'rgba(255,255,255,0.85)'; g.fillRect(x - left - 24, y - top - 14, 48, 28);
+    g.fillStyle = '#5a6455'; g.fillText(o.code, x - left, y - top);
+  }
+  const mPerPx = (156543.034 * Math.cos((c.lat * Math.PI) / 180)) / 2 ** z;
+  return { data: canvas.toDataURL('image/jpeg', 0.88), mPerMm: mPerPx / s };
+}
+
+function pdfHeader(doc, a, title, sub) {
+  doc.setTextColor(28, 36, 22);
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(17);
+  doc.text(title, A4.m, A4.m + 6);
+  doc.setFont('helvetica', 'normal'); doc.setFontSize(9.5); doc.setTextColor(90, 100, 85);
+  doc.text(sub, A4.m, A4.m + 12);
+  doc.setDrawColor(196, 0, 106); doc.setLineWidth(0.6);
+  doc.line(A4.m, A4.m + 15, A4.w - A4.m, A4.m + 15);
+}
+const areaTitle = (a) => `${a.code ? a.code + ' · ' : ''}${a.name}`;
+function areaSub(a, extra) {
+  const c = currentCampaign();
+  return [c?.name, a.flyers ? `${a.flyers} Flyer` : '', a.status !== 'free' && a.person ? a.person : '', extra, `Stand ${new Date().toLocaleDateString('de-CH')}`]
+    .filter(Boolean).join('  ·  ');
+}
+
+async function pdfMapPage(doc, a, n) {
+  pdfHeader(doc, a, areaTitle(a), areaSub(a, n ? `${n} Häuser` : ''));
+  const top = A4.m + 19, w = A4.w - 2 * A4.m, h = A4.h - top - A4.m - 8;
+  const img = await mapImage(a, w, h);
+  doc.addImage(img.data, 'JPEG', A4.m, top, w, h, undefined, 'FAST');
+  doc.setDrawColor(150, 160, 145); doc.setLineWidth(0.2); doc.rect(A4.m, top, w, h);
+  // Massstab
+  const want = img.mPerMm * 40;
+  const nice = [20, 50, 100, 200, 250, 500, 1000, 2000].reduce((p, q) => (Math.abs(q - want) < Math.abs(p - want) ? q : p));
+  const len = nice / img.mPerMm, y = top + h + 5;
+  doc.setDrawColor(28, 36, 22); doc.setLineWidth(0.5);
+  doc.line(A4.m, y, A4.m + len, y); doc.line(A4.m, y - 1.2, A4.m, y + 0.3); doc.line(A4.m + len, y - 1.2, A4.m + len, y + 0.3);
+  doc.setFontSize(8); doc.setTextColor(28, 36, 22);
+  doc.text(nice >= 1000 ? `${nice / 1000} km` : `${nice} m`, A4.m + len + 2, y + 1);
+  doc.setTextColor(90, 100, 85);
+  doc.text('Karte © OpenStreetMap-Mitwirkende', A4.w - A4.m, y + 1, { align: 'right' });
+}
+
+const STATE_PDF = { done: [[214, 236, 203], [63, 143, 31]], issue: [[252, 236, 170], [217, 164, 0]], invalid: [[248, 205, 200], [217, 48, 37]] };
+function pdfStreetPage(doc, a, list) {
+  const streets = [...streetsOf(list)].sort(streetOrder);
+  const flagged = list.some((h) => stateOf(a, h.id));
+  const top = A4.m + 21, bottom = A4.h - A4.m - (flagged ? 8 : 2);
+  const cols = 2, gap = 8, cw = (A4.w - 2 * A4.m - gap) / cols;
+  // Lay-out einmal "trocken" rechnen; passt es nicht auf die Seite, Schrift verkleinern (bis 70 %), sonst weitere Seiten.
+  const layout = (k, draw) => {
+    let col = 0, y = top, pages = 1;
+    const nameH = 5.2 * k, chipH = 4.6 * k, chipGap = 1.1 * k, fs = 8.2 * k;
+    const next = () => {
+      col += 1; y = top;
+      if (col === cols) { col = 0; pages += 1; if (draw) { doc.addPage(); pdfHeader(doc, a, `${areaTitle(a)} – Strassen (Fortsetzung)`, areaSub(a, '')); } }
+    };
+    for (const [st, rows] of streets) {
+      doc.setFontSize(fs);
+      // Höhe des Blocks vorab bestimmen, damit eine Strasse nicht mitten umbricht.
+      let lines = 1, lx = 0;
+      const widths = rows.map((r) => doc.getTextWidth(r.nr) + 2.6 * k);
+      for (const wv of widths) { if (lx + wv > cw && lx > 0) { lines += 1; lx = 0; } lx += wv + chipGap; }
+      const blockH = nameH + lines * (chipH + chipGap) + 2.4 * k;
+      if (y + blockH > bottom && y > top) next();
+      const x0 = A4.m + col * (cw + gap);
+      if (draw) {
+        doc.setDrawColor(28, 36, 22); doc.setLineWidth(0.3);
+        doc.rect(x0, y + 0.6 * k, 3.4 * k, 3.4 * k); // Kästchen zum Abhaken der ganzen Strasse
+        doc.setFont('helvetica', 'bold'); doc.setFontSize(9.6 * k); doc.setTextColor(28, 36, 22);
+        doc.text(st, x0 + 5.2 * k, y + 3.6 * k);
+        doc.setFont('helvetica', 'normal'); doc.setFontSize(7.6 * k); doc.setTextColor(120, 128, 115);
+        doc.text(String(rows.length), x0 + cw, y + 3.6 * k, { align: 'right' });
+        doc.setFontSize(fs);
+        let cx = x0, cy = y + nameH;
+        rows.forEach((r, i) => {
+          if (cx + widths[i] > x0 + cw && cx > x0) { cx = x0; cy += chipH + chipGap; }
+          const stt = STATE_PDF[stateOf(a, r.h.id)];
+          doc.setLineWidth(0.2);
+          doc.setDrawColor(...(stt ? stt[1] : [160, 170, 150]));
+          doc.setFillColor(...(stt ? stt[0] : [255, 255, 255]));
+          doc.roundedRect(cx, cy, widths[i], chipH, 0.8, 0.8, 'FD');
+          doc.setTextColor(28, 36, 22);
+          doc.text(r.nr, cx + 1.3 * k, cy + chipH * 0.72);
+          cx += widths[i] + chipGap;
+        });
+      }
+      y += blockH;
+    }
+    return pages;
+  };
+  pdfHeader(doc, a, `${areaTitle(a)} – Strassen`, areaSub(a, `${list.length} Häuser in ${streets.length} Strassen`));
+  if (!list.length) {
+    doc.setFontSize(11); doc.setTextColor(28, 36, 22);
+    doc.text('Für dieses Gebiet sind keine Gebäude hinterlegt.', A4.m, top + 4);
+    if (a.description) doc.text(doc.splitTextToSize(a.description, A4.w - 2 * A4.m), A4.m, top + 12);
+    return;
+  }
+  let k = 1;
+  while (k > 0.7 && layout(k, false) > 1) k -= 0.05;
+  layout(k, true);
+  if (flagged) {
+    const y = A4.h - A4.m - 2;
+    let x = A4.m;
+    doc.setFontSize(7.6); doc.setTextColor(90, 100, 85);
+    for (const [st, label] of [['done', 'verteilt'], ['issue', 'Problem (z. B. Briefkasten)'], ['invalid', 'keine gültige Adresse']]) {
+      doc.setFillColor(...STATE_PDF[st][0]); doc.setDrawColor(...STATE_PDF[st][1]);
+      doc.roundedRect(x, y - 2.6, 5, 3.4, 0.6, 0.6, 'FD');
+      doc.text(label, x + 6.5, y);
+      x += 9 + doc.getTextWidth(label);
+    }
+  }
+}
+
+let pdfBusy = false;
+async function exportPdf(list, name) {
+  if (pdfBusy) return;
+  pdfBusy = true;
+  toast(list.length > 1 ? `PDF mit ${list.length} Gebieten wird erstellt …` : 'PDF wird erstellt …', 20000);
+  try {
+    if (!window.jspdf) await loadAsset('script', { src: 'vendor/jspdf.umd.min.js' });
+    const doc = new window.jspdf.jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' });
+    for (const [i, a] of list.entries()) {
+      if (i) doc.addPage();
+      const hs = await housesOf(a);
+      await pdfMapPage(doc, a, hs.length);
+      doc.addPage();
+      pdfStreetPage(doc, a, hs);
+    }
+    doc.setProperties({ title: name.replace(/\.pdf$/, ''), creator: 'Flyer-Tool' });
+    doc.save(name);
+    toast('PDF ist bereit.');
+  } catch (e) {
+    console.error(e);
+    toast('Das PDF liess sich nicht erstellen. Bitte nochmals versuchen.');
+  } finally {
+    pdfBusy = false;
+  }
+}
+const fileName = (s) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
 /* ---------- Vergessene Häuser (Admin) ---------- */
 // Häuser, die in keinem Gebiet liegen, aber von Gebieten umgeben sind (höchstens 60 m vom nächsten,
@@ -1015,7 +1240,9 @@ function renderList() {
     ? [['claimed', 'Noch zu verteilen'], ['done', 'Erledigt – danke!']]
     : S.onlyFree ? [['free', 'Noch frei']]
       : [['free', 'Noch frei'], ['claimed', 'Vergeben'], ['done', 'Verteilt']];
-  box.innerHTML = filter + (groups.map(([status, title]) => {
+  const printable = pool.filter((a) => a.geometry.type !== 'Point' && a.status === 'claimed');
+  const pdf = mineOnly && printable.length ? `<button type="button" class="btn small pdf-all" data-pdf-all>Meine offenen Gebiete als PDF (${printable.length})</button>` : '';
+  box.innerHTML = pdf + filter + (groups.map(([status, title]) => {
     const rows = pool.filter((a) => a.status === status);
     if (!rows.length) return '';
     return `<h2>${title} (${rows.length})</h2>` + rows.map((a) => {
@@ -1050,6 +1277,10 @@ function otherCampaigns() {
 }
 $('#list').onclick = (e) => {
   if (e.target.closest('[data-filter]')) return toggleOnlyFree();
+  if (e.target.closest('[data-pdf-all]')) {
+    const list = S.areas.filter((a) => isMine(a) && a.status === 'claimed' && a.geometry.type !== 'Point');
+    return exportPdf(list, list.length === 1 ? `Flyer-${fileName(list[0].code || list[0].name)}.pdf` : 'Flyer-meine-Gebiete.pdf');
+  }
   const row = e.target.closest('.row');
   if (!row) return;
   const other = Number(row.dataset.campaign);
@@ -1167,7 +1398,8 @@ function renderSheet(force) {
     ${a.map_url ? `<a class="plan" href="${esc(a.map_url)}" target="_blank" rel="noopener">
         <img src="${esc(a.map_url)}" alt="Detailplan ${esc(a.name)}" loading="lazy" data-plan>
         <span>Detailplan gross öffnen ↗</span></a>` : ''}
-    <a class="btn small" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${c.lat.toFixed(5)},${c.lng.toFixed(5)}">In Google Maps öffnen${approx ? ' (ungefähre Lage)' : ''}</a>
+    <div class="btnrow"><a class="btn small" target="_blank" rel="noopener" href="https://www.google.com/maps/search/?api=1&query=${c.lat.toFixed(5)},${c.lng.toFixed(5)}">In Google Maps öffnen${approx ? ' (ungefähre Lage)' : ''}</a>
+    ${a.geometry.type !== 'Point' ? '<button class="btn small" data-act="pdf">PDF zum Ausdrucken</button>' : ''}</div>
     <h3 class="sub">Notizen zum Gebiet</h3>
     ${a.comments.map((n) => `<div class="note">
         ${S.role === 'admin' ? `<button data-act="note-remove" data-note="${n.id}" aria-label="Notiz löschen">×</button>` : ''}
@@ -1256,6 +1488,8 @@ $('#sheet').addEventListener('click', async (e) => {
   } else if (kind === 'release') {
     if (!isMine(a) && !(await ask({ title: 'Gebiet freigeben?', text: `${a.person} hat dieses Gebiet übernommen. Bitte nur freigeben, wenn das abgesprochen ist.`, ok: 'Freigeben' }))) return;
     act({ action: 'release', id }, a.marks.length ? 'Gebiet ist wieder frei. Die abgehakten Häuser bleiben gespeichert.' : 'Gebiet ist wieder frei.');
+  } else if (kind === 'pdf') {
+    exportPdf([a], `Flyer-${fileName(a.code || '')}-${fileName(a.name)}.pdf`.replace('--', '-'));
   } else if (kind === 'marks-reset') {
     if (await ask({ title: 'Alle Häkchen zurücksetzen?', text: `Alle ${a.marks.length} abgehakten und markierten Häuser in ${a.code || a.name} werden wieder offen. Das lässt sich nicht rückgängig machen.`, ok: 'Zurücksetzen' })) {
       act({ action: 'marks_reset', id }, 'Häkchen zurückgesetzt.');

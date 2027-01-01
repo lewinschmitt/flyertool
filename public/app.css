@@ -176,3 +176,5 @@ input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-
 .flagged { margin: 6px 0 0; padding: 6px 9px; border-radius: 8px; font-size: 13px; line-height: 1.35; }
 .flagged.issue { background: #fdf1c7; }
 .flagged.invalid { background: #fbdcd9; }
+.btnrow { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pdf-all { margin: 4px 0 10px; }
